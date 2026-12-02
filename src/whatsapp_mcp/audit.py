@@ -806,6 +806,31 @@ class AuditLogger:
                 CREATE INDEX IF NOT EXISTS idx_audit_agent_ts ON audit_events (agent_id, timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_audit_action_ts ON audit_events (action, timestamp DESC);
                 CREATE INDEX IF NOT EXISTS idx_audit_status ON audit_events (status);
+
+                CREATE TABLE IF NOT EXISTS revoked_media (
+                    message_id INTEGER PRIMARY KEY,
+                    revoked_at REAL NOT NULL,
+                    revoked_at_iso TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS media_blobs (
+                    content_hash TEXT NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    is_thumbnail INTEGER NOT NULL DEFAULT 0,
+                    mime_type TEXT,
+                    filename TEXT,
+                    size_bytes INTEGER,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (content_hash, message_id, is_thumbnail)
+                );
+                CREATE INDEX IF NOT EXISTS idx_media_blobs_mid ON media_blobs (message_id);
+
+                CREATE TABLE IF NOT EXISTS revoked_hashes (
+                    content_hash TEXT PRIMARY KEY,
+                    revoked_at REAL NOT NULL,
+                    revoked_at_iso TEXT NOT NULL,
+                    label TEXT
+                );
                 """
             )
         try:
@@ -1165,33 +1190,360 @@ class AuditLogger:
             "timeline": buckets,
         }
 
+    def _extract_event_media_refs(self, request_json: str, response_json: str) -> tuple[int | None, str | None]:
+        mid: int | None = None
+        chash: str | None = None
+        try:
+            resp = json.loads(response_json)
+        except Exception:
+            resp = None
+        if isinstance(resp, dict):
+            meta = resp.get("media_metadata") if isinstance(resp.get("media_metadata"), dict) else resp
+            if isinstance(meta, dict):
+                if isinstance(meta.get("message_id"), int):
+                    mid = meta["message_id"]
+                if isinstance(meta.get("content_hash"), str) and meta["content_hash"]:
+                    chash = meta["content_hash"]
+        try:
+            req = json.loads(request_json)
+        except Exception:
+            req = None
+        if isinstance(req, dict):
+            if mid is None:
+                raw_mid = req.get("message_id")
+                if isinstance(raw_mid, int):
+                    mid = raw_mid
+                elif isinstance(raw_mid, str) and raw_mid.isdigit():
+                    mid = int(raw_mid)
+            if chash is None and isinstance(req.get("content_hash"), str) and req["content_hash"]:
+                chash = req["content_hash"]
+        return mid, chash
+
+    def register_media_blob(
+        self,
+        content_hash: str,
+        *,
+        message_id: int,
+        is_thumbnail: bool = False,
+        mime_type: str | None = None,
+        filename: str | None = None,
+        size_bytes: int | None = None,
+    ) -> None:
+        """Persist content_hash -> (message_id, is_thumbnail) mapping for content-addressed serving & revocation."""
+        if not content_hash:
+            return
+        now = time.time()
+        with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO media_blobs (
+                        content_hash, message_id, is_thumbnail, mime_type, filename, size_bytes, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        content_hash,
+                        int(message_id),
+                        1 if is_thumbnail else 0,
+                        mime_type,
+                        filename,
+                        int(size_bytes) if size_bytes is not None else None,
+                        now,
+                    ),
+                )
+
+    def lookup_media_blob_sources(self, content_hash: str) -> list[tuple[int, bool]]:
+        """Return all known (message_id, is_thumbnail) sources for a content_hash (newest first)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT message_id, is_thumbnail
+                FROM media_blobs
+                WHERE content_hash = ?
+                ORDER BY is_thumbnail ASC, created_at DESC
+                """,
+                (content_hash,),
+            ).fetchall()
+        return [(int(r["message_id"]), bool(r["is_thumbnail"])) for r in rows]
+
+    def lookup_hashes_for_message(self, message_id: int) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT content_hash FROM media_blobs WHERE message_id = ?",
+                (int(message_id),),
+            ).fetchall()
+        return [str(r["content_hash"]) for r in rows]
+
+    def is_media_revoked(
+        self,
+        *,
+        message_id: int | None = None,
+        content_hash: str | None = None,
+    ) -> bool:
+        """Return True if the content_hash OR message_id (or any hash linked to it) has been revoked."""
+        with self._connect() as conn:
+            if content_hash:
+                if conn.execute(
+                    "SELECT 1 FROM revoked_hashes WHERE content_hash = ?",
+                    (content_hash,),
+                ).fetchone():
+                    return True
+            if message_id is not None:
+                mid = int(message_id)
+                if conn.execute(
+                    "SELECT 1 FROM revoked_media WHERE message_id = ?",
+                    (mid,),
+                ).fetchone():
+                    return True
+                if conn.execute(
+                    """
+                    SELECT 1 FROM media_blobs b
+                    JOIN revoked_hashes r ON r.content_hash = b.content_hash
+                    WHERE b.message_id = ?
+                    LIMIT 1
+                    """,
+                    (mid,),
+                ).fetchone():
+                    return True
+        return False
+
+    def _collect_linked_refs(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        content_hash: str | None = None,
+        message_id: int | None = None,
+        extra_hashes: list[str] | None = None,
+    ) -> tuple[set[str], set[int]]:
+        hashes: set[str] = set()
+        mids: set[int] = set()
+        if content_hash:
+            hashes.add(content_hash)
+        for h in extra_hashes or ():
+            if h:
+                hashes.add(h)
+        if message_id is not None:
+            mids.add(int(message_id))
+
+        # Expand transitively through media_blobs so identical photos across chats are all covered
+        changed = True
+        while changed:
+            changed = False
+            if hashes:
+                ph = ",".join("?" for _ in hashes)
+                for row in conn.execute(
+                    f"SELECT DISTINCT message_id FROM media_blobs WHERE content_hash IN ({ph})",
+                    list(hashes),
+                ).fetchall():
+                    m = int(row["message_id"])
+                    if m not in mids:
+                        mids.add(m)
+                        changed = True
+            if mids:
+                ph = ",".join("?" for _ in mids)
+                for row in conn.execute(
+                    f"SELECT DISTINCT content_hash FROM media_blobs WHERE message_id IN ({ph})",
+                    list(mids),
+                ).fetchall():
+                    h = str(row["content_hash"])
+                    if h not in hashes:
+                        hashes.add(h)
+                        changed = True
+        return hashes, mids
+
+    def delete_and_revoke_media(
+        self,
+        *,
+        content_hash: str | None = None,
+        message_id: int | None = None,
+        extra_hashes: list[str] | None = None,
+        label: str | None = None,
+    ) -> dict[str, Any]:
+        """Revoke a media item's public link everywhere it appears and remove its audit log entries."""
+        now = time.time()
+        now_iso = _utc_iso(now)
+        with self._lock:
+            with self._connect() as conn:
+                hashes, mids = self._collect_linked_refs(
+                    conn,
+                    content_hash=content_hash,
+                    message_id=message_id,
+                    extra_hashes=extra_hashes,
+                )
+
+                # Also scan media audit events to pick up any other message_ids sharing the same content_hash
+                rows = conn.execute(
+                    """
+                    SELECT id, request_json, response_json
+                    FROM audit_events
+                    WHERE action IN ('get_media', 'media_url_fetch')
+                    """
+                ).fetchall()
+
+                event_refs: list[tuple[int, int | None, str | None]] = []
+                for r in rows:
+                    ev_mid, ev_hash = self._extract_event_media_refs(r["request_json"], r["response_json"])
+                    event_refs.append((int(r["id"]), ev_mid, ev_hash))
+                    if (ev_hash and ev_hash in hashes) or (ev_mid is not None and ev_mid in mids):
+                        if ev_hash:
+                            hashes.add(ev_hash)
+                        if ev_mid is not None:
+                            mids.add(ev_mid)
+
+                ids_to_delete = [
+                    ev_id
+                    for ev_id, ev_mid, ev_hash in event_refs
+                    if (ev_hash and ev_hash in hashes) or (ev_mid is not None and ev_mid in mids)
+                ]
+
+                deleted = 0
+                if ids_to_delete:
+                    for i in range(0, len(ids_to_delete), 500):
+                        chunk = ids_to_delete[i : i + 500]
+                        placeholders = ",".join("?" for _ in chunk)
+                        cur = conn.execute(
+                            f"DELETE FROM audit_events WHERE id IN ({placeholders})",
+                            chunk,
+                        )
+                        deleted += int(cur.rowcount or 0)
+
+                for h in hashes:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO revoked_hashes (content_hash, revoked_at, revoked_at_iso, label) VALUES (?, ?, ?, ?)",
+                        (h, now, now_iso, label),
+                    )
+                for m in mids:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO revoked_media (message_id, revoked_at, revoked_at_iso) VALUES (?, ?, ?)",
+                        (m, now, now_iso),
+                    )
+
+        return {
+            "deleted_events": deleted,
+            "revoked": True,
+            "revoked_hashes": sorted(hashes),
+            "revoked_message_ids": sorted(mids),
+        }
+
+    def unrevoke_media(
+        self,
+        *,
+        content_hash: str | None = None,
+        message_id: int | None = None,
+    ) -> bool:
+        """Restore a previously revoked content_hash / message_id (and any linked references)."""
+        with self._lock:
+            with self._connect() as conn:
+                hashes, mids = self._collect_linked_refs(
+                    conn,
+                    content_hash=content_hash,
+                    message_id=message_id,
+                )
+                removed = 0
+                if hashes:
+                    ph = ",".join("?" for _ in hashes)
+                    cur = conn.execute(
+                        f"DELETE FROM revoked_hashes WHERE content_hash IN ({ph})",
+                        list(hashes),
+                    )
+                    removed += int(cur.rowcount or 0)
+                if mids:
+                    ph = ",".join("?" for _ in mids)
+                    cur = conn.execute(
+                        f"DELETE FROM revoked_media WHERE message_id IN ({ph})",
+                        list(mids),
+                    )
+                    removed += int(cur.rowcount or 0)
+                return removed > 0
+
+    def list_revoked_media(self) -> list[dict[str, Any]]:
+        """List revoked media items (deduplicated by content_hash, plus any legacy hashless message_ids)."""
+        with self._connect() as conn:
+            hash_rows = conn.execute(
+                "SELECT content_hash, revoked_at, revoked_at_iso, label FROM revoked_hashes ORDER BY revoked_at DESC"
+            ).fetchall()
+            mid_to_hashes: dict[int, set[str]] = {}
+            hash_to_mids: dict[str, list[int]] = {}
+            for b in conn.execute("SELECT content_hash, message_id FROM media_blobs").fetchall():
+                h = str(b["content_hash"])
+                m = int(b["message_id"])
+                mid_to_hashes.setdefault(m, set()).add(h)
+                hash_to_mids.setdefault(h, []).append(m)
+
+            mid_rows = conn.execute(
+                "SELECT message_id, revoked_at, revoked_at_iso FROM revoked_media ORDER BY revoked_at DESC"
+            ).fetchall()
+
+        revoked_hash_set = {str(r["content_hash"]) for r in hash_rows}
+        items: list[dict[str, Any]] = []
+        for r in hash_rows:
+            h = str(r["content_hash"])
+            items.append(
+                {
+                    "content_hash": h,
+                    "message_ids": sorted(set(hash_to_mids.get(h, []))),
+                    "label": r["label"] or f"sha256:{h[:12]}",
+                    "revoked_at": float(r["revoked_at"]),
+                    "revoked_at_iso": r["revoked_at_iso"],
+                }
+            )
+        for r in mid_rows:
+            m = int(r["message_id"])
+            if mid_to_hashes.get(m, set()) & revoked_hash_set:
+                continue  # Already represented by its content_hash entry
+            items.append(
+                {
+                    "content_hash": None,
+                    "message_id": m,
+                    "message_ids": [m],
+                    "label": f"Message #{m}",
+                    "revoked_at": float(r["revoked_at"]),
+                    "revoked_at_iso": r["revoked_at_iso"],
+                }
+            )
+        items.sort(key=lambda x: x["revoked_at"], reverse=True)
+        return items
+
     def list_media_gallery(
         self,
         *,
         hours: float | None = None,
+        query: str | None = None,
+        media_type: str | None = None,
         limit: int = 24,
-    ) -> list[dict[str, Any]]:
-        """Aggregate recently accessed media attachments across get_media and media_url_fetch events."""
-        where = ["action IN ('get_media', 'media_url_fetch')", "status = 'ok'"]
-        params: list[Any] = []
-        if hours is not None and hours > 0:
-            where.append("timestamp >= ?")
-            params.append(time.time() - hours * 3600.0)
-
-        where_sql = "WHERE " + " AND ".join(where)
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Aggregate accessed media deduplicated by content_hash (falling back to message_id)."""
+        cutoff = (time.time() - hours * 3600.0) if (hours is not None and hours > 0) else None
         with self._connect() as conn:
+            revoked_hash_set = {
+                str(r["content_hash"])
+                for r in conn.execute("SELECT content_hash FROM revoked_hashes").fetchall()
+            }
+            revoked_mid_set = {
+                int(r["message_id"])
+                for r in conn.execute("SELECT message_id FROM revoked_media").fetchall()
+            }
+            # Map known message_id -> content_hash (preferring full-res over thumbnail)
+            mid_to_hash: dict[int, str] = {}
+            for b in conn.execute(
+                "SELECT message_id, content_hash, is_thumbnail FROM media_blobs ORDER BY is_thumbnail ASC, created_at DESC"
+            ).fetchall():
+                m = int(b["message_id"])
+                if m not in mid_to_hash:
+                    mid_to_hash[m] = str(b["content_hash"])
+
             rows = conn.execute(
-                f"""
-                SELECT timestamp_iso, agent_id, agent_name, action, request_json, response_json
+                """
+                SELECT timestamp, timestamp_iso, agent_id, agent_name, action, request_json, response_json
                 FROM audit_events
-                {where_sql}
+                WHERE action IN ('get_media', 'media_url_fetch') AND status = 'ok'
                 ORDER BY timestamp DESC, id DESC
-                LIMIT 500
-                """,
-                params,
+                """
             ).fetchall()
 
-        by_msg: dict[int, dict[str, Any]] = {}
+        all_time_keys: set[str] = set()
+        by_key: dict[str, dict[str, Any]] = {}
         for row in rows:
             try:
                 resp = json.loads(row["response_json"])
@@ -1204,23 +1556,27 @@ class AuditLogger:
                 continue
             if meta.get("status") not in (None, "ok"):
                 continue
-            mid = meta.get("message_id")
-            if mid is None:
-                try:
-                    req = json.loads(row["request_json"])
-                    mid = req.get("message_id") if isinstance(req, dict) else None
-                except Exception:
-                    mid = None
-            if not isinstance(mid, int):
+
+            mid, chash = self._extract_event_media_refs(row["request_json"], row["response_json"])
+            if chash is None and mid is not None:
+                chash = mid_to_hash.get(mid)
+            if mid is None and chash is None:
                 continue
 
-            entry = by_msg.get(mid)
+            group_key = f"h:{chash}" if chash else f"m:{mid}"
+            all_time_keys.add(group_key)
+            if cutoff is not None and float(row["timestamp"]) < cutoff:
+                continue
+
+            entry = by_key.get(group_key)
             if entry is None:
-                if len(by_msg) >= max(1, min(int(limit), 60)):
-                    continue
                 entry = {
+                    "media_key": group_key,
+                    "content_hash": chash,
                     "message_id": mid,
+                    "message_ids": [],
                     "chat_name": meta.get("chat_name"),
+                    "chat_names": [],
                     "sender_name": meta.get("sender_name"),
                     "message_type": meta.get("message_type") or "media",
                     "mime_type": meta.get("mime_type"),
@@ -1229,12 +1585,28 @@ class AuditLogger:
                     "size_bytes": meta.get("size_bytes"),
                     "is_thumbnail": bool(meta.get("is_thumbnail")),
                     "media_url": meta.get("media_url"),
+                    "revoked": bool(
+                        (chash and chash in revoked_hash_set)
+                        or (mid is not None and mid in revoked_mid_set)
+                    ),
                     "last_accessed": row["timestamp_iso"],
                     "tool_calls": 0,
                     "url_fetches": 0,
                     "agents": [],
                 }
-                by_msg[mid] = entry
+                by_key[group_key] = entry
+
+            if mid is not None:
+                if entry["message_id"] is None:
+                    entry["message_id"] = mid
+                if mid not in entry["message_ids"]:
+                    entry["message_ids"].append(mid)
+                if mid in revoked_mid_set:
+                    entry["revoked"] = True
+
+            cname = meta.get("chat_name")
+            if cname and cname not in entry["chat_names"]:
+                entry["chat_names"].append(cname)
 
             # Enrich missing fields from older events (e.g. media_url minted on get_media)
             for key in ("chat_name", "sender_name", "mime_type", "filename", "caption", "size_bytes", "media_url"):
@@ -1252,7 +1624,74 @@ class AuditLogger:
             if aname and aname not in entry["agents"]:
                 entry["agents"].append(aname)
 
-        return list(by_msg.values())
+        items = list(by_key.values())
+        revoked_count = len(self.list_revoked_media())
+
+        # Optional media category filter
+        mtype = (media_type or "").strip().lower()
+        if mtype == "image":
+            items = [
+                it for it in items
+                if (it.get("mime_type") or "").lower().startswith("image/")
+                or (it.get("message_type") or "").lower() in ("image", "sticker")
+            ]
+        elif mtype == "audio":
+            items = [
+                it for it in items
+                if (it.get("mime_type") or "").lower().startswith("audio/")
+                or (it.get("message_type") or "").lower() == "audio"
+            ]
+        elif mtype == "video":
+            items = [
+                it for it in items
+                if (it.get("mime_type") or "").lower().startswith("video/")
+                or (it.get("message_type") or "").lower() == "video"
+            ]
+        elif mtype == "other":
+            items = [
+                it for it in items
+                if not (
+                    (it.get("mime_type") or "").lower().startswith(("image/", "audio/", "video/"))
+                    or (it.get("message_type") or "").lower() in ("image", "sticker", "audio", "video")
+                )
+            ]
+
+        # Optional text search
+        q = (query or "").strip().lower()
+        if q:
+            items = [
+                it
+                for it in items
+                if q in (it.get("content_hash") or "").lower()
+                or any(q in str(m) for m in it.get("message_ids") or [])
+                or any(q in c.lower() for c in it.get("chat_names") or [])
+                or q in (it.get("chat_name") or "").lower()
+                or q in (it.get("sender_name") or "").lower()
+                or q in (it.get("caption") or "").lower()
+                or q in (it.get("filename") or "").lower()
+                or q in (it.get("mime_type") or "").lower()
+                or any(q in a.lower() for a in it.get("agents") or [])
+            ]
+
+        total = len(items)
+        eff_offset = max(0, int(offset))
+        raw_limit = int(limit)
+        if raw_limit <= 0:
+            page = items[eff_offset:]
+            eff_limit = len(page)
+        else:
+            eff_limit = min(raw_limit, 500)
+            page = items[eff_offset : eff_offset + eff_limit]
+
+        return {
+            "items": page,
+            "total": total,
+            "total_all_time": len(all_time_keys),
+            "revoked_count": revoked_count,
+            "limit": eff_limit,
+            "offset": eff_offset,
+            "has_more": (eff_offset + len(page)) < total,
+        }
 
     def export_events(self, *, hours: float | None = None, limit: int = 5000) -> list[dict[str, Any]]:
         where_sql = ""

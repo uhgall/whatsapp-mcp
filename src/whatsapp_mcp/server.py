@@ -50,7 +50,14 @@ from whatsapp_mcp.db import (
     is_text_mime,
     resize_image_for_preview,
 )
-from whatsapp_mcp.media_urls import MediaURLSigner, safe_media_filename
+from whatsapp_mcp.media_urls import (
+    MediaURLSigner,
+    content_media_filename,
+    is_valid_content_hash,
+    safe_media_filename,
+    sha256_bytes,
+    sha256_file,
+)
 
 if TYPE_CHECKING:
     from whatsapp_mcp.oauth import LocalOAuthProvider
@@ -323,7 +330,162 @@ def create_server(
 
     if media_signer is not None:
 
+        def _audit_media_fetch(
+            request: Request,
+            *,
+            t0: float,
+            attachment: Any,
+            content_hash: str,
+            message_id: int,
+            want_thumb: bool,
+        ) -> None:
+            if active_audit is None or request.method.upper() != "GET":
+                return
+            try:
+                duration_ms = (time.perf_counter() - t0) * 1000.0
+                remote_ip = request.client.host if request.client else None
+                agent = resolve_http_media_agent(dict(request.headers), remote_ip=remote_ip)
+                media_meta = attachment.to_metadata_dict()
+                media_meta["content_hash"] = content_hash
+                mime = attachment.mime_type or "application/octet-stream"
+                sz = attachment.size_bytes or len(attachment.data)
+                thumb_tag = " (thumbnail)" if attachment.is_thumbnail else ""
+                active_audit.record(
+                    agent=agent,
+                    kind="media",
+                    action="media_url_fetch",
+                    arguments={
+                        "message_id": message_id,
+                        "content_hash": content_hash,
+                        "thumbnail": want_thumb,
+                    },
+                    response_json=json.dumps({"media_metadata": media_meta}, ensure_ascii=False, default=str),
+                    response_summary=f"{mime}{thumb_tag} · {sz:,} B · {attachment.chat_name or ''}".rstrip(" ·"),
+                    response_bytes=len(attachment.data),
+                    items_returned=1,
+                    duration_ms=duration_ms,
+                    status="ok",
+                )
+            except Exception:
+                logger.debug("Audit logging failed for media_url_fetch", exc_info=True)
+
+        def _parse_exp_param(request: Request) -> tuple[int | None, JSONResponse | None]:
+            raw_exp = request.query_params.get("exp")
+            if raw_exp is None or raw_exp == "":
+                return None, None
+            try:
+                return int(raw_exp), None
+            except ValueError:
+                return None, JSONResponse({"error": "Invalid exp parameter"}, status_code=400)
+
+        def _build_media_response(
+            request: Request,
+            *,
+            data: bytes,
+            mime: str,
+            filename: str,
+            content_hash: str,
+        ) -> Response:
+            etag = f'"{content_hash}"'
+            headers = {
+                "Content-Disposition": f'inline; filename="{filename}"',
+                "Cache-Control": "private, no-cache",
+                "ETag": etag,
+                "Content-Security-Policy": "default-src 'none'",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            }
+            if_none_match = (request.headers.get("if-none-match") or "").strip()
+            if if_none_match and (if_none_match == etag or if_none_match == f"W/{etag}"):
+                return Response(status_code=304, headers=headers)
+            body = b"" if request.method.upper() == "HEAD" else data
+            if request.method.upper() == "HEAD":
+                headers["Content-Length"] = str(len(data))
+            return Response(content=body, media_type=mime, headers=headers)
+
+        async def serve_content_signed_media(request: Request) -> Response:
+            t0 = time.perf_counter()
+            chash = (request.path_params.get("content_hash") or "").lower()
+            sig = request.path_params.get("sig", "")
+            if not is_valid_content_hash(chash):
+                return JSONResponse({"error": "Invalid content hash"}, status_code=400)
+
+            exp_val, exp_err = _parse_exp_param(request)
+            if exp_err is not None:
+                return exp_err
+
+            valid, reason = media_signer.verify_content(
+                content_hash=chash,
+                sig=sig,
+                exp=exp_val,
+            )
+            if not valid:
+                return JSONResponse({"error": "Forbidden", "detail": reason}, status_code=403)
+
+            # Enforce revocation BEFORE ETag 304 so revoking kills access immediately
+            if active_audit is not None and active_audit.is_media_revoked(content_hash=chash):
+                return JSONResponse(
+                    {"error": "Forbidden", "detail": "Media URL has been revoked"},
+                    status_code=403,
+                )
+
+            sources: list[tuple[int, bool]] = []
+            if active_audit is not None:
+                sources.extend(active_audit.lookup_media_blob_sources(chash))
+            for pair in media_signer.lookup_content_sources(chash):
+                if pair not in sources:
+                    sources.append(pair)
+
+            attachment = None
+            matched_mid = 0
+            matched_thumb = False
+            for src_mid, src_thumb in sources:
+                try:
+                    cand = repo.get_media(
+                        message_id=src_mid,
+                        thumbnail=src_thumb,
+                        allow_thumbnail_fallback=True,
+                        max_bytes=HTTP_MAX_MEDIA_BYTES,
+                        hard_max_bytes=HTTP_MAX_MEDIA_BYTES,
+                    )
+                except ValueError:
+                    continue
+                if cand.status == "ok" and cand.data is not None and sha256_bytes(cand.data) == chash:
+                    attachment = cand
+                    matched_mid = src_mid
+                    matched_thumb = src_thumb
+                    break
+
+            if attachment is None or attachment.data is None:
+                return JSONResponse({"error": "Media unavailable"}, status_code=404)
+
+            mime = attachment.mime_type or "application/octet-stream"
+            fname = content_media_filename(
+                chash,
+                mime_type=mime,
+                filename=attachment.filename,
+                thumbnail=attachment.is_thumbnail,
+            )
+            resp = _build_media_response(
+                request,
+                data=attachment.data,
+                mime=mime,
+                filename=fname,
+                content_hash=chash,
+            )
+            if resp.status_code == 200:
+                _audit_media_fetch(
+                    request,
+                    t0=t0,
+                    attachment=attachment,
+                    content_hash=chash,
+                    message_id=matched_mid,
+                    want_thumb=matched_thumb,
+                )
+            return resp
+
         async def serve_signed_media(request: Request) -> Response:
+            """Legacy per-message_id v1 signed URL handler (also enforces content-hash revocation)."""
             t0 = time.perf_counter()
             raw_id = request.path_params.get("message_id", "")
             sig = request.path_params.get("sig", "")
@@ -333,13 +495,9 @@ def create_server(
                 return JSONResponse({"error": "Invalid message_id"}, status_code=400)
 
             want_thumb = request.query_params.get("thumb", "").lower() in {"1", "true", "yes"}
-            raw_exp = request.query_params.get("exp")
-            exp_val: int | None = None
-            if raw_exp is not None and raw_exp != "":
-                try:
-                    exp_val = int(raw_exp)
-                except ValueError:
-                    return JSONResponse({"error": "Invalid exp parameter"}, status_code=400)
+            exp_val, exp_err = _parse_exp_param(request)
+            if exp_err is not None:
+                return exp_err
 
             valid, reason = media_signer.verify(
                 message_id=mid,
@@ -349,6 +507,12 @@ def create_server(
             )
             if not valid:
                 return JSONResponse({"error": "Forbidden", "detail": reason}, status_code=403)
+
+            if active_audit is not None and active_audit.is_media_revoked(message_id=mid):
+                return JSONResponse(
+                    {"error": "Forbidden", "detail": "Media URL has been revoked"},
+                    status_code=403,
+                )
 
             try:
                 attachment = repo.get_media(
@@ -367,6 +531,13 @@ def create_server(
                     status_code=404,
                 )
 
+            chash = sha256_bytes(attachment.data)
+            if active_audit is not None and active_audit.is_media_revoked(content_hash=chash):
+                return JSONResponse(
+                    {"error": "Forbidden", "detail": "Media URL has been revoked"},
+                    status_code=403,
+                )
+
             mime = attachment.mime_type or "application/octet-stream"
             fname = safe_media_filename(
                 attachment.filename,
@@ -374,48 +545,30 @@ def create_server(
                 mime_type=mime,
                 thumbnail=attachment.is_thumbnail,
             )
-            if exp_val and exp_val > 0:
-                remaining = max(0, exp_val - int(time.time()))
-                cache_control = f"private, max-age={remaining}"
-            else:
-                cache_control = "private, max-age=31536000, immutable"
+            resp = _build_media_response(
+                request,
+                data=attachment.data,
+                mime=mime,
+                filename=fname,
+                content_hash=chash,
+            )
+            if resp.status_code == 200:
+                _audit_media_fetch(
+                    request,
+                    t0=t0,
+                    attachment=attachment,
+                    content_hash=chash,
+                    message_id=mid,
+                    want_thumb=want_thumb,
+                )
+            return resp
 
-            headers = {
-                "Content-Disposition": f'inline; filename="{fname}"',
-                "Cache-Control": cache_control,
-                "Content-Security-Policy": "default-src 'none'",
-                "X-Content-Type-Options": "nosniff",
-                "Referrer-Policy": "no-referrer",
-            }
-
-            if active_audit is not None and request.method.upper() == "GET":
-                try:
-                    duration_ms = (time.perf_counter() - t0) * 1000.0
-                    remote_ip = request.client.host if request.client else None
-                    agent = resolve_http_media_agent(dict(request.headers), remote_ip=remote_ip)
-                    media_meta = attachment.to_metadata_dict()
-                    sz = attachment.size_bytes or len(attachment.data)
-                    thumb_tag = " (thumbnail)" if attachment.is_thumbnail else ""
-                    active_audit.record(
-                        agent=agent,
-                        kind="media",
-                        action="media_url_fetch",
-                        arguments={"message_id": mid, "thumbnail": want_thumb},
-                        response_json=json.dumps({"media_metadata": media_meta}, ensure_ascii=False, default=str),
-                        response_summary=f"{mime}{thumb_tag} · {sz:,} B · {attachment.chat_name or ''}".rstrip(" ·"),
-                        response_bytes=len(attachment.data),
-                        items_returned=1,
-                        duration_ms=duration_ms,
-                        status="ok",
-                    )
-                except Exception:
-                    logger.debug("Audit logging failed for media_url_fetch", exc_info=True)
-
-            body = b"" if request.method.upper() == "HEAD" else attachment.data
-            if request.method.upper() == "HEAD":
-                headers["Content-Length"] = str(len(attachment.data))
-            return Response(content=body, media_type=mime, headers=headers)
-
+        mcp.custom_route("/media/h/{content_hash}/{sig}/{filename}", methods=["GET", "HEAD"])(
+            serve_content_signed_media
+        )
+        mcp.custom_route("/media/h/{content_hash}/{sig}", methods=["GET", "HEAD"])(
+            serve_content_signed_media
+        )
         mcp.custom_route("/media/{message_id}/{sig}/{filename}", methods=["GET", "HEAD"])(serve_signed_media)
         mcp.custom_route("/media/{message_id}/{sig}", methods=["GET", "HEAD"])(serve_signed_media)
 
@@ -685,9 +838,43 @@ def create_server(
         mime = attachment.mime_type or "application/octet-stream"
         is_inline_image = mime in INLINE_IMAGE_MIME_TYPES
 
-        # Mint a persistent signed URL whenever HTTP media serving is enabled
+        # Compute SHA-256 content hash so identical photos across chats share one canonical URL
+        content_hash: str | None = None
+        if attachment.data is not None:
+            content_hash = sha256_bytes(attachment.data)
+        elif attachment.local_path and attachment.status == "too_large":
+            try:
+                lp = Path(attachment.local_path)
+                if lp.is_file():
+                    content_hash = sha256_file(lp)
+            except OSError:
+                content_hash = None
+
+        if content_hash is not None:
+            meta["content_hash"] = content_hash
+            if media_signer is not None:
+                media_signer.register_content_source(
+                    content_hash,
+                    message_id=message_id,
+                    is_thumbnail=attachment.is_thumbnail,
+                )
+            if active_audit is not None:
+                try:
+                    active_audit.register_media_blob(
+                        content_hash,
+                        message_id=message_id,
+                        is_thumbnail=attachment.is_thumbnail,
+                        mime_type=mime,
+                        filename=attachment.filename,
+                        size_bytes=attachment.size_bytes,
+                    )
+                except Exception:
+                    logger.debug("Failed to register media_blob", exc_info=True)
+
+        # Mint a persistent content-addressed signed URL whenever HTTP media serving is enabled
         can_serve_http = (
             media_signer is not None
+            and content_hash is not None
             and (
                 (attachment.status == "ok" and attachment.data is not None)
                 or (
@@ -698,9 +885,13 @@ def create_server(
             )
         )
         media_url: str | None = None
-        if can_serve_http and media_signer is not None:
-            media_url, expires_at = media_signer.mint_url(
-                message_id=message_id,
+        is_revoked = active_audit is not None and active_audit.is_media_revoked(
+            message_id=message_id,
+            content_hash=content_hash,
+        )
+        if can_serve_http and media_signer is not None and content_hash is not None and not is_revoked:
+            media_url, expires_at = media_signer.mint_content_url(
+                content_hash=content_hash,
                 filename=attachment.filename,
                 mime_type=mime,
                 thumbnail=attachment.is_thumbnail,
@@ -708,6 +899,8 @@ def create_server(
             meta["media_url"] = media_url
             if expires_at is not None:
                 meta["media_url_expires_at"] = expires_at
+        elif is_revoked:
+            meta["media_url_revoked"] = True
 
         # Prepare inline vision preview (optionally downscaled for speed; media_url always has full-res original)
         inline_image_bytes: bytes | None = None

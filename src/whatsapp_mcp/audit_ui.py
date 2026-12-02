@@ -17,6 +17,9 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 from whatsapp_mcp.db import HARD_MAX_MEDIA_BYTES, INLINE_IMAGE_MIME_TYPES
+from whatsapp_mcp.media_urls import safe_media_filename, sha256_bytes, sha256_file
+
+DOWNLOAD_MAX_MEDIA_BYTES = 50 * 1024 * 1024  # 50 MiB cap for local/authenticated downloads
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
@@ -695,6 +698,7 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
 
     /* Recently Accessed Media Gallery */
     .media-gallery-section {{ margin-bottom: 20px; }}
+    .mg-controls {{ display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }}
     .media-gallery {{
       display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
       gap: 12px;
@@ -706,7 +710,7 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     }}
     .mg-card:hover {{ border-color: var(--border-strong); transform: translateY(-1px); }}
     .mg-thumb {{
-      height: 132px; background: var(--code-bg); display: flex; align-items: center;
+      height: 138px; background: var(--code-bg); display: flex; align-items: center;
       justify-content: center; overflow: hidden; border-bottom: 1px solid var(--border);
       position: relative;
     }}
@@ -717,10 +721,29 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
       text-transform: uppercase;
     }}
     .mg-badge {{
-      position: absolute; top: 8px; right: 8px; font-size: 10.5px; font-weight: 700;
+      position: absolute; top: 8px; left: 8px; font-size: 10.5px; font-weight: 700;
       padding: 2px 7px; border-radius: 999px; background: rgba(10, 15, 29, 0.78);
-      color: #f8fafc; backdrop-filter: blur(4px);
+      color: #f8fafc; backdrop-filter: blur(4px); pointer-events: none;
     }}
+    .mg-corner-actions {{
+      position: absolute; top: 7px; right: 7px; display: flex; align-items: center; gap: 5px;
+      z-index: 2;
+    }}
+    .mg-corner-btn {{
+      width: 28px; height: 28px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.16);
+      background: rgba(10, 15, 29, 0.80); color: #f8fafc; backdrop-filter: blur(6px);
+      display: inline-flex; align-items: center; justify-content: center;
+      cursor: pointer; text-decoration: none; padding: 0;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease, transform 0.12s ease;
+    }}
+    .mg-corner-btn:hover {{
+      background: rgba(34, 197, 94, 0.92); border-color: rgba(34, 197, 94, 1); color: #052e16;
+      transform: scale(1.06);
+    }}
+    .mg-corner-btn.danger:hover {{
+      background: rgba(239, 68, 68, 0.92); border-color: rgba(239, 68, 68, 1); color: #ffffff;
+    }}
+    .mg-corner-btn svg {{ width: 14px; height: 14px; display: block; }}
     .mg-body {{ padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; flex: 1; }}
     .mg-title {{
       font-size: 12.5px; font-weight: 700; color: var(--text);
@@ -734,8 +757,72 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
       display: flex; align-items: center; justify-content: space-between; gap: 6px;
       margin-top: auto; padding-top: 6px; font-size: 11px; color: var(--text-dim);
     }}
+    .mg-foot-links {{ display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }}
     .mg-foot a {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
     .mg-foot a:hover {{ text-decoration: underline; }}
+    .mg-more-bar {{
+      margin-top: 10px; display: flex; justify-content: center;
+    }}
+    .mg-empty-bar {{
+      background: var(--bg-elev); border: 1px dashed var(--border-strong); border-radius: var(--radius);
+      padding: 12px 16px; display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; font-size: 12.5px; color: var(--text-muted);
+    }}
+
+    /* Modals (All Media Browser, Delete Confirmation, Revoked Links) */
+    .modal-backdrop {{
+      position: fixed; inset: 0; z-index: 100; background: rgba(5, 9, 18, 0.76);
+      backdrop-filter: blur(4px); display: none; align-items: center; justify-content: center;
+      padding: 20px;
+    }}
+    .modal-backdrop.open {{ display: flex; }}
+    .modal-box {{
+      background: var(--bg-elev); border: 1px solid var(--border-strong); border-radius: 16px;
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55); width: 100%; max-width: 1180px;
+      max-height: 88vh; display: flex; flex-direction: column; overflow: hidden;
+    }}
+    .modal-box.compact {{ max-width: 460px; }}
+    .modal-head {{
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 14px 18px; background: var(--bg-elev-2); border-bottom: 1px solid var(--border);
+    }}
+    .modal-head h2 {{ margin: 0; font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px; }}
+    .modal-close {{
+      width: 30px; height: 30px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--bg-elev); color: var(--text-muted); font-size: 18px; line-height: 1;
+      cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
+    }}
+    .modal-close:hover {{ color: var(--text); border-color: var(--border-strong); }}
+    .modal-toolbar {{
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+      padding: 12px 18px; border-bottom: 1px solid var(--border); background: var(--bg-elev);
+    }}
+    .modal-body {{
+      padding: 16px 18px; overflow: auto; flex: 1;
+    }}
+    .modal-foot {{
+      display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+      padding: 12px 18px; background: var(--bg-elev-2); border-top: 1px solid var(--border);
+    }}
+    .revoked-row {{
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 9px 11px; border-radius: 9px; background: var(--bg-elev-2);
+      border: 1px solid var(--border); margin-bottom: 8px; font-size: 12.5px;
+    }}
+    .toast {{
+      position: fixed; bottom: 20px; right: 20px; z-index: 150;
+      background: var(--bg-elev-2); border: 1px solid var(--border-strong);
+      color: var(--text); border-radius: 11px; padding: 10px 14px;
+      box-shadow: 0 14px 40px rgba(0, 0, 0, 0.45);
+      display: flex; align-items: center; gap: 12px; font-size: 12.5px;
+      opacity: 0; transform: translateY(10px); pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+    }}
+    .toast.show {{ opacity: 1; transform: translateY(0); pointer-events: auto; }}
+    .toast-undo {{
+      border: 1px solid var(--accent-border); background: var(--accent-soft); color: var(--accent);
+      border-radius: 7px; padding: 3px 9px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+    }}
 
     .meta-strip {{
       margin-top: 12px; padding: 9px 12px; border-radius: 9px;
@@ -849,11 +936,22 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     <div class="media-gallery-section" id="mediaGallerySection" style="display:none">
       <div class="sec-head">
         <div class="sec-title">
-          Recently Accessed Media
+          Accessed Media
           <span class="pill" id="mediaCountPill">0 items</span>
+          <button id="revokedPillBtn" class="pill pill-clear" style="display:none;color:var(--danger);border-color:rgba(248,113,113,0.35);background:var(--danger-soft)" title="View or restore revoked media URLs"></button>
+        </div>
+        <div class="mg-controls">
+          <div class="seg" id="mediaScopeSeg" role="group" aria-label="Media gallery timeframe">
+            <button data-scope="window" class="active">Window</button>
+            <button data-scope="all">All time</button>
+          </div>
+          <button id="openAllMediaBtn" class="btn" title="Browse &amp; search all accessed media">View all media</button>
         </div>
       </div>
       <div class="media-gallery" id="mediaGallery"></div>
+      <div class="mg-more-bar" id="mediaMoreBar" style="display:none">
+        <button id="mediaShowAllInlineBtn" class="btn">View all media →</button>
+      </div>
     </div>
 
     <div class="sec-head">
@@ -903,6 +1001,51 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     </div>
   </div>
 
+  <!-- All Media Browser Modal -->
+  <div class="modal-backdrop" id="allMediaModal" role="dialog" aria-modal="true" aria-labelledby="allMediaTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 id="allMediaTitle">All Accessed Media <span class="pill" id="allMediaCountPill">0 items</span></h2>
+        <button class="modal-close" id="closeAllMediaBtn" title="Close (Esc)">×</button>
+      </div>
+      <div class="modal-toolbar">
+        <div class="search-box">
+          <input id="allMediaSearch" type="text" placeholder="Filter by chat, sender, caption, filename, or #message_id…" autocomplete="off" />
+          <button id="allMediaSearchClear" class="search-clear" title="Clear search">×</button>
+        </div>
+        <div class="seg" id="allMediaTypeSeg" role="group" aria-label="Media type">
+          <button data-mtype="" class="active">All</button>
+          <button data-mtype="image">Images</button>
+          <button data-mtype="audio">Audio</button>
+          <button data-mtype="video">Video</button>
+          <button data-mtype="other">Docs &amp; Other</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="media-gallery" id="allMediaGrid"></div>
+        <div class="mg-more-bar" id="allMediaLoadMoreBar" style="display:none">
+          <button id="allMediaLoadMoreBtn" class="btn">Load more…</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Revoked Media Links Modal -->
+  <div class="modal-backdrop" id="revokedModal" role="dialog" aria-modal="true" aria-labelledby="revokedModalTitle">
+    <div class="modal-box compact">
+      <div class="modal-head">
+        <h2 id="revokedModalTitle">Revoked Media Links</h2>
+        <button class="modal-close" id="closeRevokedBtn" title="Close (Esc)">×</button>
+      </div>
+      <div class="modal-body" id="revokedListBody"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite">
+    <span id="toastMsg"></span>
+    <button type="button" class="toast-undo" id="toastUndoBtn" style="display:none">Restore link</button>
+  </div>
+
 <script>
 (() => {{
   const state = {{
@@ -911,6 +1054,7 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     action: "",
     status: "",
     mediaOnly: false,
+    mediaScope: "window", // "window" | "all"
     query: "",
     limit: 50,
     offset: 0,
@@ -920,8 +1064,17 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     viewModes: new Map(), // eventId -> "readable" | "json"
     agentColors: new Map(),
     agentNames: new Map(),
+    mediaByKey: new Map(),
     lastStats: null,
     lastEvents: null,
+    allMediaOpen: false,
+    allMediaQuery: "",
+    allMediaType: "",
+    allMediaOffset: 0,
+    allMediaItems: [],
+    allMediaHasMore: false,
+    toastTimer: null,
+    lastRevokedPayload: null,
   }};
 
   const PALETTE = [
@@ -1051,16 +1204,22 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
       evParams.set("limit", String(state.limit));
       evParams.set("offset", String(state.offset));
 
+      const mgParams = new URLSearchParams();
+      if (state.mediaScope === "window" && state.hours > 0) {{
+        mgParams.set("hours", String(state.hours));
+      }}
+      mgParams.set("limit", "12");
+
       const [stats, eventsData, mediaGallery] = await Promise.all([
         apiGet("/api/logs/stats" + (hParam ? "?" + hParam : "")),
         apiGet("/api/logs?" + evParams.toString()),
-        apiGet("/api/logs/media-gallery" + (hParam ? "?" + hParam : "")),
+        apiGet("/api/logs/media-gallery?" + mgParams.toString()),
       ]);
 
       state.lastStats = stats;
       state.lastEvents = eventsData;
       renderStats(stats);
-      renderMediaGallery(mediaGallery.items || []);
+      renderMediaGallery(mediaGallery || {{}});
       renderEvents(eventsData);
       document.getElementById("lastUpdated").textContent = "Updated " + new Date().toLocaleTimeString();
       if (stats.db_path) {{
@@ -1278,57 +1437,291 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     }});
   }}
 
-  function renderMediaGallery(items) {{
+  const ICON_DOWNLOAD =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>' +
+    '<polyline points="7 10 12 15 17 10"/>' +
+    '<line x1="12" y1="15" x2="12" y2="3"/></svg>';
+
+  const ICON_TRASH =
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<polyline points="3 6 5 6 21 6"/>' +
+    '<path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>' +
+    '<path d="M10 11v6"/><path d="M14 11v6"/>' +
+    '<path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
+
+  function showToast(msg, undoPayload = null) {{
+    const el = document.getElementById("toast");
+    const msgEl = document.getElementById("toastMsg");
+    const undoBtn = document.getElementById("toastUndoBtn");
+    msgEl.textContent = msg;
+    state.lastRevokedPayload = undoPayload;
+    undoBtn.style.display = undoPayload ? "inline-flex" : "none";
+    el.classList.add("show");
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {{
+      el.classList.remove("show");
+      state.lastRevokedPayload = null;
+    }}, 5500);
+  }}
+
+  function buildMediaCardHtml(item) {{
+    const mkey = item.media_key || (item.content_hash ? "h:" + item.content_hash : "m:" + item.message_id);
+    state.mediaByKey.set(mkey, item);
+    const isImg = item.mime_type && item.mime_type.startsWith("image/");
+    const thumbQ = item.is_thumbnail ? "?thumbnail=1" : "";
+    const previewHref = "/api/logs/media/" + encodeURIComponent(item.message_id) + thumbQ;
+    const downloadHref = "/api/logs/media/" + encodeURIComponent(item.message_id) + "?download=1";
+    const openUrl = isImg ? ("/api/logs/media/" + encodeURIComponent(item.message_id)) : (item.media_url || downloadHref);
+
+    const thumbHtml = isImg
+      ? '<img src="' + previewHref + '" alt="Media" loading="lazy" />'
+      : '<div class="mg-file-icon">' + esc((item.message_type || "file").slice(0, 12)) + "</div>";
+    const counts = [];
+    if (item.tool_calls > 0) counts.push(item.tool_calls + " tool");
+    if (item.url_fetches > 0) counts.push(item.url_fetches + " view" + (item.url_fetches === 1 ? "" : "s"));
+    const badge = counts.join(" · ") || "media";
+    const title = item.caption || item.filename || ("Message #" + item.message_id);
+    const chats = Array.isArray(item.chat_names) && item.chat_names.length ? item.chat_names : (item.chat_name ? [item.chat_name] : []);
+    const chatLabel = chats.length > 1 ? (chats[0] + " (+" + (chats.length - 1) + " chats)") : (chats[0] || "");
+    const sub = [chatLabel, item.sender_name, item.size_bytes ? fmtBytes(item.size_bytes) : null].filter(Boolean).join(" · ");
+    const agentsText = (item.agents || []).slice(0, 2).join(", ") || fmtRel(item.last_accessed);
+
+    return (
+      '<div class="mg-card" data-mkey="' + esc(mkey) + '" title="Click to filter feed to this media">' +
+        '<div class="mg-thumb">' +
+          thumbHtml +
+          '<span class="mg-badge">' + esc(badge) + '</span>' +
+          '<div class="mg-corner-actions">' +
+            '<a class="mg-corner-btn" href="' + downloadHref + '" download title="Download original file" aria-label="Download" onclick="event.stopPropagation()">' + ICON_DOWNLOAD + '</a>' +
+            '<button type="button" class="mg-corner-btn danger" data-delete-key="' + esc(mkey) + '" title="Revoke public link everywhere &amp; remove from log" aria-label="Delete and revoke">' + ICON_TRASH + '</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="mg-body">' +
+          '<div class="mg-title">' + esc(title) + '</div>' +
+          '<div class="mg-sub" title="' + esc(chats.join(", ")) + '">' + esc(sub) + '</div>' +
+          '<div class="mg-foot">' +
+            '<span title="' + esc(item.last_accessed || "") + '">' + esc(agentsText) + '</span>' +
+            '<span class="mg-foot-links">' +
+              '<a href="' + esc(openUrl) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">Open ↗</a>' +
+            '</span>' +
+          '</div>' +
+        '</div>' +
+      '</div>'
+    );
+  }}
+
+  function bindMediaCardEvents(container, {{ closeModalOnSelect = false }} = {{}}) {{
+    container.querySelectorAll(".mg-card[data-mkey]").forEach((card) => {{
+      card.addEventListener("click", () => {{
+        const mkey = card.getAttribute("data-mkey");
+        const item = state.mediaByKey.get(mkey);
+        if (!item) return;
+        const filterVal = item.content_hash || String(item.message_id || "");
+        searchInput.value = filterVal;
+        state.query = filterVal;
+        searchClear.classList.add("show");
+        state.offset = 0;
+        if (closeModalOnSelect) closeAllMediaModal();
+        refreshAll();
+      }});
+    }});
+    container.querySelectorAll("button[data-delete-key]").forEach((btn) => {{
+      btn.addEventListener("click", async (e) => {{
+        e.stopPropagation();
+        const mkey = btn.getAttribute("data-delete-key");
+        const item = state.mediaByKey.get(mkey);
+        if (!item) return;
+        btn.disabled = true;
+        await deleteAndRevokeMedia(item);
+      }});
+    }});
+  }}
+
+  function renderMediaGallery(data) {{
     const sec = document.getElementById("mediaGallerySection");
     const grid = document.getElementById("mediaGallery");
     const pill = document.getElementById("mediaCountPill");
-    if (!items || !items.length) {{
+    const moreBar = document.getElementById("mediaMoreBar");
+    const showAllInlineBtn = document.getElementById("mediaShowAllInlineBtn");
+    const openAllBtn = document.getElementById("openAllMediaBtn");
+    const revokedBtn = document.getElementById("revokedPillBtn");
+
+    const items = data.items || [];
+    const total = Number(data.total ?? items.length);
+    const totalAll = Number(data.total_all_time ?? total);
+    const revokedCount = Number(data.revoked_count ?? 0);
+
+    if (totalAll === 0 && revokedCount === 0) {{
       sec.style.display = "none";
       grid.innerHTML = "";
       return;
     }}
     sec.style.display = "block";
-    pill.textContent = items.length + (items.length === 1 ? " item" : " items");
-    grid.innerHTML = items.map((item) => {{
-      const isImg = item.mime_type && item.mime_type.startsWith("image/");
-      const thumbQ = item.is_thumbnail ? "?thumbnail=1" : "";
-      const thumbHtml = isImg
-        ? '<img src="/api/logs/media/' + encodeURIComponent(item.message_id) + thumbQ + '" alt="Media" loading="lazy" />'
-        : '<div class="mg-file-icon">' + esc((item.message_type || "file").slice(0, 12)) + "</div>";
-      const counts = [];
-      if (item.tool_calls > 0) counts.push(item.tool_calls + " tool");
-      if (item.url_fetches > 0) counts.push(item.url_fetches + " view" + (item.url_fetches === 1 ? "" : "s"));
-      const badge = counts.join(" · ") || "media";
-      const title = item.caption || item.filename || ("Message #" + item.message_id);
-      const sub = [item.chat_name, item.sender_name, item.size_bytes ? fmtBytes(item.size_bytes) : null].filter(Boolean).join(" · ");
-      const openHref = item.media_url
-        ? '<a href="' + esc(item.media_url) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">Open ↗</a>'
-        : '<span>' + esc(fmtRel(item.last_accessed)) + '</span>';
+
+    if (revokedCount > 0) {{
+      revokedBtn.style.display = "inline-flex";
+      revokedBtn.textContent = revokedCount + " revoked";
+    }} else {{
+      revokedBtn.style.display = "none";
+    }}
+
+    if (state.mediaScope === "all") {{
+      pill.textContent = fmtNum(total) + (total === 1 ? " item (all time)" : " items (all time)");
+    }} else {{
+      pill.textContent =
+        fmtNum(total) + " in window" + (totalAll > total ? " · " + fmtNum(totalAll) + " all time" : "");
+    }}
+    openAllBtn.textContent = "View all media (" + fmtNum(totalAll) + ")";
+
+    if (!items.length) {{
+      grid.innerHTML =
+        '<div class="mg-empty-bar" style="grid-column:1/-1">' +
+          '<span>No media accessed in this time window, but <b>' + fmtNum(totalAll) + '</b> item(s) exist across all time.</span>' +
+          '<button type="button" class="btn" id="mgSwitchAllBtn">Show all ' + fmtNum(totalAll) + ' items</button>' +
+        '</div>';
+      moreBar.style.display = "none";
+      const sw = document.getElementById("mgSwitchAllBtn");
+      if (sw) sw.addEventListener("click", () => openAllMediaModal());
+      return;
+    }}
+
+    grid.innerHTML = items.map(buildMediaCardHtml).join("");
+    bindMediaCardEvents(grid, {{ closeModalOnSelect: false }});
+
+    if (data.has_more || totalAll > items.length) {{
+      moreBar.style.display = "flex";
+      showAllInlineBtn.textContent = "View all " + fmtNum(totalAll) + " media items →";
+    }} else {{
+      moreBar.style.display = "none";
+    }}
+  }}
+
+  async function fetchAllMediaPage({{ reset = false }} = {{}}) {{
+    if (reset) {{
+      state.allMediaOffset = 0;
+      state.allMediaItems = [];
+    }}
+    const params = new URLSearchParams();
+    params.set("limit", "60");
+    params.set("offset", String(state.allMediaOffset));
+    if (state.allMediaQuery.trim()) params.set("q", state.allMediaQuery.trim());
+    if (state.allMediaType) params.set("type", state.allMediaType);
+
+    const data = await apiGet("/api/logs/media-gallery?" + params.toString());
+    const batch = data.items || [];
+    state.allMediaItems = reset ? batch : state.allMediaItems.concat(batch);
+    state.allMediaOffset = state.allMediaItems.length;
+    state.allMediaHasMore = Boolean(data.has_more);
+
+    const pill = document.getElementById("allMediaCountPill");
+    pill.textContent = fmtNum(data.total || 0) + ((data.total || 0) === 1 ? " item" : " items");
+
+    const grid = document.getElementById("allMediaGrid");
+    if (!state.allMediaItems.length) {{
+      grid.innerHTML =
+        '<div class="empty" style="grid-column:1/-1"><h3>No media found</h3>' +
+        '<p>Try clearing your search or media type filter.</p></div>';
+    }} else {{
+      grid.innerHTML = state.allMediaItems.map(buildMediaCardHtml).join("");
+      bindMediaCardEvents(grid, {{ closeModalOnSelect: true }});
+    }}
+
+    const loadMoreBar = document.getElementById("allMediaLoadMoreBar");
+    loadMoreBar.style.display = state.allMediaHasMore ? "flex" : "none";
+  }}
+
+  function openAllMediaModal() {{
+    state.allMediaOpen = true;
+    document.getElementById("allMediaModal").classList.add("open");
+    fetchAllMediaPage({{ reset: true }});
+  }}
+
+  function closeAllMediaModal() {{
+    state.allMediaOpen = false;
+    document.getElementById("allMediaModal").classList.remove("open");
+  }}
+
+  async function deleteAndRevokeMedia(item) {{
+    const label = item.caption || item.filename || item.chat_name || ("Message #" + item.message_id);
+    const payload = {{
+      content_hash: item.content_hash || null,
+      message_id: item.message_id || null,
+      label,
+    }};
+    const res = await fetch("/api/logs/media/delete", {{
+      method: "POST",
+      credentials: "same-origin",
+      headers: {{
+        "Content-Type": "application/json",
+        "X-Requested-With": "whatsapp-mcp-viewer",
+      }},
+      body: JSON.stringify(payload),
+    }});
+    if (res.ok) {{
+      const data = await res.json();
+      const undoRef = {{
+        content_hash: (data.revoked_hashes && data.revoked_hashes[0]) || item.content_hash || null,
+        message_id: item.message_id || null,
+      }};
+      showToast("Public link revoked everywhere & removed from log", undoRef);
+      await refreshAll();
+      if (state.allMediaOpen) await fetchAllMediaPage({{ reset: true }});
+    }}
+  }}
+
+  async function unrevokeMedia(payload) {{
+    const res = await fetch("/api/logs/media/unrevoke", {{
+      method: "POST",
+      credentials: "same-origin",
+      headers: {{
+        "Content-Type": "application/json",
+        "X-Requested-With": "whatsapp-mcp-viewer",
+      }},
+      body: JSON.stringify(payload),
+    }});
+    return res.ok;
+  }}
+
+  async function openRevokedModal() {{
+    const modal = document.getElementById("revokedModal");
+    const body = document.getElementById("revokedListBody");
+    body.innerHTML = '<div style="color:var(--text-muted);font-size:12.5px">Loading…</div>';
+    modal.classList.add("open");
+    const data = await apiGet("/api/logs/media/revoked");
+    const items = data.items || [];
+    if (!items.length) {{
+      body.innerHTML = '<div class="empty" style="padding:20px"><h3>No revoked links</h3><p>All signed media URLs are currently active.</p></div>';
+      return;
+    }}
+    body.innerHTML = items.map((r, idx) => {{
+      const subParts = [
+        r.content_hash ? ("sha256:" + r.content_hash.slice(0, 12)) : null,
+        r.message_ids && r.message_ids.length ? (r.message_ids.length + " ref" + (r.message_ids.length === 1 ? "" : "s")) : null,
+        "Revoked " + fmtLocalTime(r.revoked_at_iso),
+      ].filter(Boolean).join(" · ");
       return (
-        '<div class="mg-card" data-mid="' + esc(item.message_id) + '" title="Click to filter feed to message #' + esc(item.message_id) + '">' +
-          '<div class="mg-thumb">' + thumbHtml + '<span class="mg-badge">' + esc(badge) + '</span></div>' +
-          '<div class="mg-body">' +
-            '<div class="mg-title">' + esc(title) + '</div>' +
-            '<div class="mg-sub">' + esc(sub) + '</div>' +
-            '<div class="mg-foot">' +
-              '<span>' + esc((item.agents || []).slice(0, 2).join(", ")) + '</span>' +
-              openHref +
-            '</div>' +
-          '</div>' +
+        '<div class="revoked-row">' +
+          '<div style="min-width:0"><div class="mg-title">' + esc(r.label || "Revoked media") + '</div><div style="font-size:11px;color:var(--text-dim)">' + esc(subParts) + '</div></div>' +
+          '<button type="button" class="btn" data-rev-idx="' + idx + '">Restore</button>' +
         '</div>'
       );
     }}).join("");
-
-    grid.querySelectorAll(".mg-card[data-mid]").forEach((card) => {{
-      card.addEventListener("click", () => {{
-        const mid = card.getAttribute("data-mid");
-        searchInput.value = mid;
-        state.query = mid;
-        searchClear.classList.add("show");
-        state.offset = 0;
-        refreshAll();
+    body.querySelectorAll("button[data-rev-idx]").forEach((btn) => {{
+      btn.addEventListener("click", async () => {{
+        const entry = items[Number(btn.getAttribute("data-rev-idx"))];
+        if (!entry) return;
+        btn.disabled = true;
+        if (await unrevokeMedia({{ content_hash: entry.content_hash || null, message_id: entry.message_id || null }})) {{
+          await refreshAll();
+          await openRevokedModal();
+        }}
       }});
     }});
+  }}
+
+  function closeRevokedModal() {{
+    document.getElementById("revokedModal").classList.remove("open");
   }}
 
   function hasReadableView(ev) {{
@@ -1373,12 +1766,23 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
         '<div class="kv-k">' + esc(k) + '</div><div class="kv-v">' + esc(v) + "</div>"
       ).join("") + "</div>";
 
-      if (m.media_url) {{
-        const expLabel = m.media_url_expires_at ? ("Expires " + fmtLocalTime(m.media_url_expires_at)) : "Permanent signed URL";
+      if (m.message_id && (m.status === "ok" || m.status == null)) {{
+        const expLabel = m.media_url
+          ? (m.media_url_expires_at ? ("Expires " + fmtLocalTime(m.media_url_expires_at)) : "Permanent signed URL")
+          : (m.media_url_revoked ? "Signed URL revoked" : "Local media");
+        const dlHref = "/api/logs/media/" + encodeURIComponent(m.message_id) + "?download=1";
+        const openLink = m.media_url
+          ? '<a href="' + esc(m.media_url) + '" target="_blank" rel="noopener noreferrer">Open full-res ↗</a>'
+          : (m.mime_type && m.mime_type.startsWith("image/")
+              ? '<a href="/api/logs/media/' + encodeURIComponent(m.message_id) + '" target="_blank" rel="noopener noreferrer">Open full-res ↗</a>'
+              : "");
         out +=
           '<div class="media-link-bar">' +
             '<span>' + esc(expLabel) + '</span>' +
-            '<a href="' + esc(m.media_url) + '" target="_blank" rel="noopener noreferrer">Open full-res media ↗</a>' +
+            '<span style="display:inline-flex;align-items:center;gap:12px">' +
+              '<a href="' + dlHref + '" download>Download ↓</a>' +
+              openLink +
+            '</span>' +
           '</div>';
       }}
 
@@ -1670,6 +2074,66 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     refreshAll();
   }});
 
+  // Media gallery scope toggle + All Media browser + Delete/Revoke modals
+  document.querySelectorAll("#mediaScopeSeg button").forEach((btn) => {{
+    btn.addEventListener("click", () => {{
+      document.querySelectorAll("#mediaScopeSeg button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.mediaScope = btn.getAttribute("data-scope") || "window";
+      refreshAll();
+    }});
+  }});
+
+  document.getElementById("openAllMediaBtn").addEventListener("click", openAllMediaModal);
+  document.getElementById("mediaShowAllInlineBtn").addEventListener("click", openAllMediaModal);
+  document.getElementById("closeAllMediaBtn").addEventListener("click", closeAllMediaModal);
+  document.getElementById("allMediaModal").addEventListener("click", (e) => {{
+    if (e.target.id === "allMediaModal") closeAllMediaModal();
+  }});
+  document.getElementById("allMediaLoadMoreBtn").addEventListener("click", () => {{
+    fetchAllMediaPage({{ reset: false }});
+  }});
+
+  let allMediaDebounce = null;
+  const allMediaSearch = document.getElementById("allMediaSearch");
+  const allMediaSearchClear = document.getElementById("allMediaSearchClear");
+  allMediaSearch.addEventListener("input", () => {{
+    state.allMediaQuery = allMediaSearch.value;
+    allMediaSearchClear.classList.toggle("show", Boolean(state.allMediaQuery));
+    clearTimeout(allMediaDebounce);
+    allMediaDebounce = setTimeout(() => fetchAllMediaPage({{ reset: true }}), 200);
+  }});
+  allMediaSearchClear.addEventListener("click", () => {{
+    allMediaSearch.value = "";
+    state.allMediaQuery = "";
+    allMediaSearchClear.classList.remove("show");
+    fetchAllMediaPage({{ reset: true }});
+  }});
+
+  document.querySelectorAll("#allMediaTypeSeg button").forEach((btn) => {{
+    btn.addEventListener("click", () => {{
+      document.querySelectorAll("#allMediaTypeSeg button").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.allMediaType = btn.getAttribute("data-mtype") || "";
+      fetchAllMediaPage({{ reset: true }});
+    }});
+  }});
+
+  document.getElementById("revokedPillBtn").addEventListener("click", openRevokedModal);
+  document.getElementById("closeRevokedBtn").addEventListener("click", closeRevokedModal);
+  document.getElementById("revokedModal").addEventListener("click", (e) => {{
+    if (e.target.id === "revokedModal") closeRevokedModal();
+  }});
+
+  document.getElementById("toastUndoBtn").addEventListener("click", async () => {{
+    const ref = state.lastRevokedPayload;
+    if (!ref) return;
+    if (await unrevokeMedia(ref)) {{
+      showToast("Media link restored");
+      await refreshAll();
+    }}
+  }});
+
   let searchDebounce = null;
   const searchInput = document.getElementById("searchInput");
   const searchClear = document.getElementById("searchClear");
@@ -1690,6 +2154,16 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     refreshAll();
   }});
   document.addEventListener("keydown", (e) => {{
+    if (e.key === "Escape") {{
+      if (document.getElementById("revokedModal").classList.contains("open")) {{
+        closeRevokedModal();
+        return;
+      }}
+      if (state.allMediaOpen) {{
+        closeAllMediaModal();
+        return;
+      }}
+    }}
     if (e.key === "/" && document.activeElement !== searchInput && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) {{
       e.preventDefault();
       searchInput.focus();
@@ -1863,11 +2337,141 @@ def _build_viewer_handlers(
         ok, _ = guard.is_authorized(request)
         if not ok:
             return _unauthorized(request, is_html=False)
-        items = audit_logger.list_media_gallery(
+        data = audit_logger.list_media_gallery(
             hours=_parse_float_param(request, "hours"),
+            query=request.query_params.get("q") or None,
+            media_type=request.query_params.get("type") or None,
             limit=_parse_int_param(request, "limit", 24),
+            offset=_parse_int_param(request, "offset", 0),
         )
-        return JSONResponse({"items": items}, headers=VIEWER_API_HEADERS)
+        return JSONResponse(data, headers=VIEWER_API_HEADERS)
+
+    async def api_media_revoked(request: Request) -> Response:
+        ok, _ = guard.is_authorized(request)
+        if not ok:
+            return _unauthorized(request, is_html=False)
+        return JSONResponse({"items": audit_logger.list_revoked_media()}, headers=VIEWER_API_HEADERS)
+
+    def _hashes_from_repo_for_message(mid: int) -> list[str]:
+        if repo is None:
+            return []
+        found: list[str] = []
+        for want_thumb in (False, True):
+            try:
+                att = repo.get_media(
+                    message_id=mid,
+                    thumbnail=want_thumb,
+                    allow_thumbnail_fallback=False,
+                    max_bytes=DOWNLOAD_MAX_MEDIA_BYTES,
+                    hard_max_bytes=DOWNLOAD_MAX_MEDIA_BYTES,
+                )
+            except Exception:
+                continue
+            h: str | None = None
+            if att.status == "ok" and att.data is not None:
+                h = sha256_bytes(att.data)
+            elif att.local_path:
+                try:
+                    from pathlib import Path
+
+                    lp = Path(att.local_path)
+                    if lp.is_file():
+                        h = sha256_file(lp)
+                except OSError:
+                    h = None
+            if h and h not in found:
+                found.append(h)
+        return found
+
+    async def api_media_delete(request: Request) -> Response:
+        ok, _ = guard.is_authorized(request)
+        if not ok:
+            return _unauthorized(request, is_html=False)
+        if request.headers.get("x-requested-with") != "whatsapp-mcp-viewer":
+            return JSONResponse(
+                {"error": "Missing X-Requested-With header"},
+                status_code=403,
+                headers=VIEWER_API_HEADERS,
+            )
+        mid: int | None = None
+        chash: str | None = None
+        label: str | None = None
+
+        raw_id = request.path_params.get("message_id")
+        if raw_id is not None and raw_id != "":
+            try:
+                mid = int(raw_id)
+            except ValueError:
+                return JSONResponse({"error": "Invalid message_id"}, status_code=400, headers=VIEWER_API_HEADERS)
+
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                if body.get("content_hash"):
+                    chash = str(body["content_hash"]).strip().lower()
+                if mid is None and body.get("message_id") is not None:
+                    mid = int(body["message_id"])
+                if body.get("label"):
+                    label = str(body["label"])[:160]
+        except Exception:
+            pass
+
+        if mid is None and not chash:
+            return JSONResponse(
+                {"error": "Must provide content_hash or message_id"},
+                status_code=400,
+                headers=VIEWER_API_HEADERS,
+            )
+
+        # Also hash the local file (full + thumb) on the fly so legacy pre-hash entries
+        # are revoked by SHA-256 across EVERY chat where this exact media appears.
+        extra_hashes = _hashes_from_repo_for_message(mid) if mid is not None else []
+        result = audit_logger.delete_and_revoke_media(
+            content_hash=chash,
+            message_id=mid,
+            extra_hashes=extra_hashes,
+            label=label,
+        )
+        return JSONResponse(result, headers=VIEWER_API_HEADERS)
+
+    async def api_media_unrevoke(request: Request) -> Response:
+        ok, _ = guard.is_authorized(request)
+        if not ok:
+            return _unauthorized(request, is_html=False)
+        if request.headers.get("x-requested-with") != "whatsapp-mcp-viewer":
+            return JSONResponse(
+                {"error": "Missing X-Requested-With header"},
+                status_code=403,
+                headers=VIEWER_API_HEADERS,
+            )
+        mid: int | None = None
+        chash: str | None = None
+        raw_id = request.path_params.get("message_id")
+        if raw_id is not None and raw_id != "":
+            try:
+                mid = int(raw_id)
+            except ValueError:
+                return JSONResponse({"error": "Invalid message_id"}, status_code=400, headers=VIEWER_API_HEADERS)
+        try:
+            body = await request.json()
+            if isinstance(body, dict):
+                if body.get("content_hash"):
+                    chash = str(body["content_hash"]).strip().lower()
+                if mid is None and body.get("message_id") is not None:
+                    mid = int(body["message_id"])
+        except Exception:
+            pass
+        if mid is None and not chash:
+            return JSONResponse(
+                {"error": "Must provide content_hash or message_id"},
+                status_code=400,
+                headers=VIEWER_API_HEADERS,
+            )
+        unrevoked = audit_logger.unrevoke_media(content_hash=chash, message_id=mid)
+        return JSONResponse(
+            {"content_hash": chash, "message_id": mid, "unrevoked": unrevoked},
+            headers=VIEWER_API_HEADERS,
+        )
 
     async def api_stats(request: Request) -> Response:
         ok, _ = guard.is_authorized(request)
@@ -1917,22 +2521,36 @@ def _build_viewer_handlers(
         except ValueError:
             return Response(status_code=400, headers=VIEWER_API_HEADERS)
         want_thumb = request.query_params.get("thumbnail", "").lower() in {"1", "true", "yes"}
+        want_download = request.query_params.get("download", "").lower() in {"1", "true", "yes"}
+        max_sz = DOWNLOAD_MAX_MEDIA_BYTES if want_download else HARD_MAX_MEDIA_BYTES
         try:
             att = repo.get_media(
                 message_id=mid,
                 thumbnail=want_thumb,
                 allow_thumbnail_fallback=True,
-                max_bytes=HARD_MAX_MEDIA_BYTES,
+                max_bytes=max_sz,
+                hard_max_bytes=max_sz,
             )
         except Exception:
             return Response(status_code=404, headers=VIEWER_API_HEADERS)
-        if att.status != "ok" or att.data is None or att.mime_type not in INLINE_IMAGE_MIME_TYPES:
+        if att.status != "ok" or att.data is None:
             return Response(status_code=404, headers=VIEWER_API_HEADERS)
+        mime = att.mime_type or "application/octet-stream"
+        if not want_download and mime not in INLINE_IMAGE_MIME_TYPES:
+            return Response(status_code=404, headers=VIEWER_API_HEADERS)
+        fname = safe_media_filename(
+            att.filename,
+            message_id=mid,
+            mime_type=mime,
+            thumbnail=att.is_thumbnail,
+        )
+        disposition = f'attachment; filename="{fname}"' if want_download else f'inline; filename="{fname}"'
         return Response(
             content=att.data,
-            media_type=att.mime_type,
+            media_type=mime,
             headers={
                 **VIEWER_API_HEADERS,
+                "Content-Disposition": disposition,
                 "Content-Security-Policy": "default-src 'none'",
             },
         )
@@ -1944,6 +2562,9 @@ def _build_viewer_handlers(
         "api_logs": api_logs,
         "api_stats": api_stats,
         "api_media_gallery": api_media_gallery,
+        "api_media_revoked": api_media_revoked,
+        "api_media_delete": api_media_delete,
+        "api_media_unrevoke": api_media_unrevoke,
         "api_export": api_export,
         "api_clear": api_clear,
         "api_media_preview": api_media_preview,
@@ -1967,6 +2588,11 @@ def register_audit_routes(
     mcp.custom_route("/api/logs", methods=["GET"])(h["api_logs"])
     mcp.custom_route("/api/logs/stats", methods=["GET"])(h["api_stats"])
     mcp.custom_route("/api/logs/media-gallery", methods=["GET"])(h["api_media_gallery"])
+    mcp.custom_route("/api/logs/media/revoked", methods=["GET"])(h["api_media_revoked"])
+    mcp.custom_route("/api/logs/media/delete", methods=["POST"])(h["api_media_delete"])
+    mcp.custom_route("/api/logs/media/unrevoke", methods=["POST"])(h["api_media_unrevoke"])
+    mcp.custom_route("/api/logs/media/{message_id}/delete", methods=["POST"])(h["api_media_delete"])
+    mcp.custom_route("/api/logs/media/{message_id}/unrevoke", methods=["POST"])(h["api_media_unrevoke"])
     mcp.custom_route("/api/logs/export", methods=["GET"])(h["api_export"])
     mcp.custom_route("/api/logs/clear", methods=["POST"])(h["api_clear"])
     mcp.custom_route("/api/logs/media/{message_id}", methods=["GET"])(h["api_media_preview"])
@@ -1992,6 +2618,11 @@ def build_standalone_viewer_app(
             Route("/api/logs", h["api_logs"], methods=["GET"]),
             Route("/api/logs/stats", h["api_stats"], methods=["GET"]),
             Route("/api/logs/media-gallery", h["api_media_gallery"], methods=["GET"]),
+            Route("/api/logs/media/revoked", h["api_media_revoked"], methods=["GET"]),
+            Route("/api/logs/media/delete", h["api_media_delete"], methods=["POST"]),
+            Route("/api/logs/media/unrevoke", h["api_media_unrevoke"], methods=["POST"]),
+            Route("/api/logs/media/{message_id}/delete", h["api_media_delete"], methods=["POST"]),
+            Route("/api/logs/media/{message_id}/unrevoke", h["api_media_unrevoke"], methods=["POST"]),
             Route("/api/logs/export", h["api_export"], methods=["GET"]),
             Route("/api/logs/clear", h["api_clear"], methods=["POST"]),
             Route("/api/logs/media/{message_id}", h["api_media_preview"], methods=["GET"]),

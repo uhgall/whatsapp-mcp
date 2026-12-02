@@ -1373,9 +1373,10 @@ async def test_signed_media_urls_permanent_revocable_and_audited(
     assert "Do NOT call get_media again" in meta["display_hint"]
 
     signed_url = meta["media_url"]
+    content_hash = meta["content_hash"]
     parsed = urlparse(signed_url)
-    assert parsed.path.startswith("/media/102/")
-    sig_segment = parsed.path.split("/")[3]
+    assert parsed.path.startswith(f"/media/h/{content_hash}/")
+    sig_segment = parsed.path.split("/")[4]
 
     with TestClient(app, base_url=public_url, client=("127.0.0.1", 55555)) as client:
         # 2. Signed URL serves exact untouched original bytes without Bearer auth
@@ -1390,8 +1391,19 @@ async def test_signed_media_urls_permanent_revocable_and_audited(
         assert r.status_code == 200
         assert r.content == png_bytes
         assert r.headers["content-security-policy"] == "default-src 'none'"
-        assert "immutable" in r.headers["cache-control"]
+        assert r.headers["cache-control"] == "private, no-cache"
+        assert r.headers["etag"] == f'"{content_hash}"'
         assert r.headers["x-content-type-options"] == "nosniff"
+
+        # 2b. Conditional ETag request returns 304 Not Modified while active
+        r_304 = client.get(
+            parsed.path,
+            headers={
+                "Host": "wa-media-test.ngrok-free.app",
+                "If-None-Match": f'"{content_hash}"',
+            },
+        )
+        assert r_304.status_code == 304
 
         # 3. HEAD request works with Content-Length and empty body
         r_head = client.head(parsed.path, headers={"Host": "wa-media-test.ngrok-free.app"})
@@ -1399,10 +1411,11 @@ async def test_signed_media_urls_permanent_revocable_and_audited(
         assert r_head.content == b""
         assert int(r_head.headers["content-length"]) == len(png_bytes)
 
-        # 4. Tampered signature, wrong message_id, or wrong thumb flag -> 403
-        assert client.get(f"/media/102/tampered-sig/photo.png").status_code == 403
-        assert client.get(f"/media/101/{sig_segment}/photo.png").status_code == 403
-        assert client.get(f"{parsed.path}?thumb=1").status_code == 403
+        # 4. Tampered signature or wrong content hash -> 403
+        assert client.get(f"/media/h/{content_hash}/tampered-sig/photo.png").status_code == 403
+        other_hash = "0" * 64
+        assert client.get(f"/media/h/{other_hash}/{sig_segment}/photo.png").status_code == 403
+        assert client.get("/media/102/tampered-sig/photo.png").status_code == 403
 
         # 5. Audit log recorded media_url_fetch without leaking signature, and gallery aggregates it
         events = client.get(
@@ -1421,13 +1434,15 @@ async def test_signed_media_urls_permanent_revocable_and_audited(
         assert len(gallery["items"]) == 1
         item = gallery["items"][0]
         assert item["message_id"] == 102
+        assert item["content_hash"] == content_hash
         assert item["tool_calls"] == 1
         assert item["url_fetches"] == 1
         assert item["media_url"] == signed_url
 
-    # 6. Simulate server restart: new signer loading same key_file STILL validates signed_url!
+    # 6. Simulate server restart: new signer + same audit_db & key_file STILL validates signed_url!
     signer2 = MediaURLSigner(public_url=public_url, key_path=key_file, ttl_seconds=0)
-    mcp2, _ = create_server(db_dir=sample_whatsapp_dir, media_signer=signer2, enable_audit_log=False)
+    audit2 = AuditLogger(audit_db)
+    mcp2, _ = create_server(db_dir=sample_whatsapp_dir, media_signer=signer2, audit_logger=audit2)
     app2 = build_http_app(mcp2, transport="streamable-http", public_url=public_url, allow_any_host=True)
     with TestClient(app2, base_url=public_url) as client2:
         assert client2.get(parsed.path).status_code == 200
@@ -1509,6 +1524,154 @@ async def test_get_media_vision_preview_resize_and_options(
     assert "media_url" not in meta_local
     assert "display_hint" in meta_local
     assert str(photo_path) in meta_local["display_hint"]
+
+
+@pytest.mark.anyio
+async def test_media_gallery_all_media_download_delete_and_revoke(
+    media_whatsapp_dir: Path, tmp_path: Path
+) -> None:
+    """Verify content-hash dedupe across chats, all-media pagination/filters, download, and always-revoke delete."""
+    key_file = tmp_path / "gallery_media.key"
+    audit_db = tmp_path / "gallery_audit.sqlite"
+    public_url = "https://wa-gallery-test.ngrok-free.app"
+
+    png_bytes = _make_synthetic_png(48, 32)
+    photo_path = media_whatsapp_dir / "Message" / "Media" / "alice" / "photo.jpg"
+    photo_path.write_bytes(png_bytes)
+
+    # Put the EXACT same photo bytes in a second chat with a different filename (1002 -> mislabeled.jpg)
+    dup_photo_path = media_whatsapp_dir / "Message" / "Media" / "alice" / "mislabeled.jpg"
+    dup_photo_path.write_bytes(png_bytes)
+
+    signer = MediaURLSigner(public_url=public_url, key_path=key_file, ttl_seconds=0)
+    audit_logger = AuditLogger(audit_db)
+    mcp, _ = create_server(
+        db_dir=media_whatsapp_dir,
+        audit_logger=audit_logger,
+        media_signer=signer,
+    )
+
+    # Access identical photo via TWO different messages (1001 & 1002) -> MUST produce exact same URL!
+    res_img1 = await mcp.call_tool("get_media", {"message_id": 1001, "original_resolution": True})
+    meta_img1 = json.loads(res_img1.content[0].text)
+    res_img2 = await mcp.call_tool("get_media", {"message_id": 1002, "original_resolution": True})
+    meta_img2 = json.loads(res_img2.content[0].text)
+
+    assert meta_img1["content_hash"] == meta_img2["content_hash"]
+    assert meta_img1["media_url"] == meta_img2["media_url"]
+    img_hash = meta_img1["content_hash"]
+    img_path = urlparse(meta_img1["media_url"]).path
+
+    # Also mint legacy v1 URLs for both message_ids to verify revoking the hash kills legacy URLs too!
+    legacy_url_1, _ = signer.mint_url(message_id=1001, filename="photo.jpg", mime_type="image/png")
+    legacy_url_2, _ = signer.mint_url(message_id=1002, filename="mislabeled.jpg", mime_type="image/png")
+    legacy_path_1 = urlparse(legacy_url_1).path
+    legacy_path_2 = urlparse(legacy_url_2).path
+
+    # Also access an audio voice note (1003) and a PDF document (1005)
+    res_aud = await mcp.call_tool("get_media", {"message_id": 1003})
+    assert json.loads(res_aud.content[0].text)["status"] == "ok"
+
+    res_pdf = await mcp.call_tool("get_media", {"message_id": 1005})
+    assert json.loads(res_pdf.content[0].text)["status"] == "ok"
+
+    app = build_http_app(mcp, transport="streamable-http", public_url=public_url, allow_any_host=True)
+    local_hdr = {"Host": "127.0.0.1:8765"}
+    csrf_hdr = {"Host": "127.0.0.1:8765", "X-Requested-With": "whatsapp-mcp-viewer"}
+
+    with TestClient(app, base_url=public_url, client=("127.0.0.1", 55555)) as client:
+        # 1. Gallery deduplicates 1001 + 1002 into ONE item -> 3 unique items total (photo, audio, pdf)
+        page1 = client.get("/api/logs/media-gallery?limit=2&offset=0", headers=local_hdr).json()
+        assert page1["total"] == 3
+        assert page1["total_all_time"] == 3
+        assert page1["has_more"] is True
+        assert len(page1["items"]) == 2
+
+        page2 = client.get("/api/logs/media-gallery?limit=2&offset=2", headers=local_hdr).json()
+        assert page2["has_more"] is False
+        assert len(page2["items"]) == 1
+
+        # 2. Type filter and text query filter
+        imgs_only = client.get("/api/logs/media-gallery?type=image", headers=local_hdr).json()
+        assert len(imgs_only["items"]) == 1
+        img_item = imgs_only["items"][0]
+        assert img_item["content_hash"] == img_hash
+        assert set(img_item["message_ids"]) == {1001, 1002}
+        assert img_item["tool_calls"] == 2
+
+        aud_only = client.get("/api/logs/media-gallery?type=audio", headers=local_hdr).json()
+        assert [it["message_id"] for it in aud_only["items"]] == [1003]
+
+        other_only = client.get("/api/logs/media-gallery?type=other", headers=local_hdr).json()
+        assert [it["message_id"] for it in other_only["items"]] == [1005]
+
+        q_pdf = client.get("/api/logs/media-gallery?q=report", headers=local_hdr).json()
+        assert [it["message_id"] for it in q_pdf["items"]] == [1005]
+
+        # 3. Direct download endpoint works for images AND non-image files (PDF) with attachment disposition
+        dl_img = client.get("/api/logs/media/1001?download=1", headers=local_hdr)
+        assert dl_img.status_code == 200
+        assert dl_img.content == png_bytes
+        assert "attachment;" in dl_img.headers["content-disposition"]
+
+        dl_pdf = client.get("/api/logs/media/1005?download=1", headers=local_hdr)
+        assert dl_pdf.status_code == 200
+        assert dl_pdf.content.startswith(b"%PDF-")
+        assert "attachment;" in dl_pdf.headers["content-disposition"]
+        assert "report.pdf" in dl_pdf.headers["content-disposition"]
+
+        # Inline preview without ?download=1 still rejects non-image PDFs
+        assert client.get("/api/logs/media/1005", headers=local_hdr).status_code == 404
+
+        # 4. Delete requires CSRF header
+        no_csrf = client.post("/api/logs/media/delete", json={"content_hash": img_hash}, headers=local_hdr)
+        assert no_csrf.status_code == 403
+
+        # 5. One-click delete ALWAYS revokes public URL everywhere (v2 hash URL + ALL legacy v1 URLs + ETag 304!)
+        assert client.get(img_path).status_code == 200
+        assert client.get(legacy_path_1).status_code == 200
+        assert client.get(legacy_path_2).status_code == 200
+
+        del_resp = client.post(
+            "/api/logs/media/delete",
+            json={"content_hash": img_hash, "message_id": 1001, "label": "photo.jpg"},
+            headers=csrf_hdr,
+        )
+        assert del_resp.status_code == 200
+        del_data = del_resp.json()
+        assert del_data["deleted_events"] >= 2  # both 1001 and 1002 events removed
+        assert del_data["revoked"] is True
+        assert img_hash in del_data["revoked_hashes"]
+        assert {1001, 1002}.issubset(set(del_data["revoked_message_ids"]))
+        assert photo_path.exists() and dup_photo_path.exists()  # original WhatsApp files NEVER deleted!
+
+        # Content-addressed URL returns 403 even with If-None-Match ETag header!
+        assert client.get(img_path, headers={"If-None-Match": f'"{img_hash}"'}).status_code == 403
+        # Legacy v1 URLs for BOTH 1001 and 1002 also return 403!
+        assert client.get(legacy_path_1).status_code == 403
+        assert client.get(legacy_path_2).status_code == 403
+
+        # Subsequent get_media on either 1001 or 1002 refuses to mint a public URL while revoked
+        res_after = await mcp.call_tool("get_media", {"message_id": 1002, "original_resolution": True})
+        meta_after = json.loads(res_after.content[0].text)
+        assert "media_url" not in meta_after
+        assert meta_after.get("media_url_revoked") is True
+
+        # Revoked list reports the revoked hash cleanly
+        revoked_list = client.get("/api/logs/media/revoked", headers=local_hdr).json()
+        assert [r["content_hash"] for r in revoked_list["items"]] == [img_hash]
+
+        # 6. Restore (unrevoke) re-enables the content-addressed URL & legacy URLs immediately
+        unrev = client.post(
+            "/api/logs/media/unrevoke",
+            json={"content_hash": img_hash},
+            headers=csrf_hdr,
+        )
+        assert unrev.status_code == 200
+        assert unrev.json()["unrevoked"] is True
+        assert client.get(img_path).status_code == 200
+        assert client.get(legacy_path_2).status_code == 200
+
 
 
 
