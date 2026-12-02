@@ -37,21 +37,27 @@ from whatsapp_mcp.audit import (
     ClientInfoCache,
     InitializeSnifferMiddleware,
     resolve_agent_identity,
+    resolve_http_media_agent,
     serialize_and_summarize_response,
 )
 from whatsapp_mcp.audit_ui import ViewerAuthGuard, is_viewer_path, register_audit_routes
 from whatsapp_mcp.db import (
+    DEFAULT_INLINE_MAX_DIMENSION,
     DEFAULT_MAX_MEDIA_BYTES,
     HARD_MAX_MEDIA_BYTES,
     INLINE_IMAGE_MIME_TYPES,
     WhatsAppRepository,
     is_text_mime,
+    resize_image_for_preview,
 )
+from whatsapp_mcp.media_urls import MediaURLSigner, safe_media_filename
 
 if TYPE_CHECKING:
     from whatsapp_mcp.oauth import LocalOAuthProvider
 
 logger = logging.getLogger(__name__)
+
+HTTP_MAX_MEDIA_BYTES = 50 * 1024 * 1024  # 50 MiB for direct HTTP /media/ streaming
 
 READ_ONLY_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
@@ -69,6 +75,10 @@ Recommended workflow:
 3. Use `search_messages` to find keywords across all conversations, then call `get_message_context` with a `message_id` to inspect the surrounding thread.
 4. Use `get_recent_activity` for a quick summary of messages across all chats in the last N hours.
 5. Use `get_media` with a `message_id` to view downloaded images, thumbnails, voice notes, text files, or documents.
+   IMPORTANT for displaying photos/media to the user:
+   - MCP ImageContent returned by `get_media` is visible to YOU (the model) for analysis, NOT automatically rendered to the user in most chat UIs (including ChatGPT and Claude.ai).
+   - Whenever the user asks to see or show a photo, embed `media_url` directly in your reply using Markdown (`![caption](media_url)`) on your FIRST turn—do NOT assume the user can see ImageContent, and do NOT call `get_media` twice for the same message.
+   - If `media_url` is not present (e.g. local stdio), reference `local_path` directly when supported, or decode & attach the image once immediately.
 
 All timestamps are ISO-8601 UTC. No messages can be sent, modified, or deleted by this server.
 """
@@ -90,7 +100,8 @@ class BearerAuthMiddleware:
         path = scope.get("path", "")
         method = scope.get("method", "").upper()
         # Viewer routes (/logs, /api/logs*) enforce their own localhost/cookie/Bearer auth guard.
-        if path in self._public_paths or is_viewer_path(path) or method == "OPTIONS":
+        # Signed media routes (/media/*) enforce their own HMAC-SHA256 signature verification.
+        if path in self._public_paths or is_viewer_path(path) or path.startswith("/media/") or method == "OPTIONS":
             await self.app(scope, receive, send)
             return
 
@@ -270,6 +281,7 @@ def create_server(
     db_dir: str | Path | None = None,
     *,
     oauth_provider: LocalOAuthProvider | None = None,
+    media_signer: MediaURLSigner | None = None,
     audit_logger: AuditLogger | None = None,
     audit_log_path: str | Path | None = None,
     enable_audit_log: bool = True,
@@ -308,6 +320,104 @@ def create_server(
             if request.method == "POST":
                 return await oauth_provider.handle_approve_post(request)
             return await oauth_provider.handle_approve_get(request)
+
+    if media_signer is not None:
+
+        async def serve_signed_media(request: Request) -> Response:
+            t0 = time.perf_counter()
+            raw_id = request.path_params.get("message_id", "")
+            sig = request.path_params.get("sig", "")
+            try:
+                mid = int(raw_id)
+            except ValueError:
+                return JSONResponse({"error": "Invalid message_id"}, status_code=400)
+
+            want_thumb = request.query_params.get("thumb", "").lower() in {"1", "true", "yes"}
+            raw_exp = request.query_params.get("exp")
+            exp_val: int | None = None
+            if raw_exp is not None and raw_exp != "":
+                try:
+                    exp_val = int(raw_exp)
+                except ValueError:
+                    return JSONResponse({"error": "Invalid exp parameter"}, status_code=400)
+
+            valid, reason = media_signer.verify(
+                message_id=mid,
+                sig=sig,
+                thumbnail=want_thumb,
+                exp=exp_val,
+            )
+            if not valid:
+                return JSONResponse({"error": "Forbidden", "detail": reason}, status_code=403)
+
+            try:
+                attachment = repo.get_media(
+                    message_id=mid,
+                    thumbnail=want_thumb,
+                    allow_thumbnail_fallback=True,
+                    max_bytes=HTTP_MAX_MEDIA_BYTES,
+                    hard_max_bytes=HTTP_MAX_MEDIA_BYTES,
+                )
+            except ValueError:
+                return JSONResponse({"error": "Not found"}, status_code=404)
+
+            if attachment.status != "ok" or attachment.data is None:
+                return JSONResponse(
+                    {"error": "Media unavailable", "status": attachment.status},
+                    status_code=404,
+                )
+
+            mime = attachment.mime_type or "application/octet-stream"
+            fname = safe_media_filename(
+                attachment.filename,
+                message_id=mid,
+                mime_type=mime,
+                thumbnail=attachment.is_thumbnail,
+            )
+            if exp_val and exp_val > 0:
+                remaining = max(0, exp_val - int(time.time()))
+                cache_control = f"private, max-age={remaining}"
+            else:
+                cache_control = "private, max-age=31536000, immutable"
+
+            headers = {
+                "Content-Disposition": f'inline; filename="{fname}"',
+                "Cache-Control": cache_control,
+                "Content-Security-Policy": "default-src 'none'",
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            }
+
+            if active_audit is not None and request.method.upper() == "GET":
+                try:
+                    duration_ms = (time.perf_counter() - t0) * 1000.0
+                    remote_ip = request.client.host if request.client else None
+                    agent = resolve_http_media_agent(dict(request.headers), remote_ip=remote_ip)
+                    media_meta = attachment.to_metadata_dict()
+                    sz = attachment.size_bytes or len(attachment.data)
+                    thumb_tag = " (thumbnail)" if attachment.is_thumbnail else ""
+                    active_audit.record(
+                        agent=agent,
+                        kind="media",
+                        action="media_url_fetch",
+                        arguments={"message_id": mid, "thumbnail": want_thumb},
+                        response_json=json.dumps({"media_metadata": media_meta}, ensure_ascii=False, default=str),
+                        response_summary=f"{mime}{thumb_tag} · {sz:,} B · {attachment.chat_name or ''}".rstrip(" ·"),
+                        response_bytes=len(attachment.data),
+                        items_returned=1,
+                        duration_ms=duration_ms,
+                        status="ok",
+                    )
+                except Exception:
+                    logger.debug("Audit logging failed for media_url_fetch", exc_info=True)
+
+            body = b"" if request.method.upper() == "HEAD" else attachment.data
+            if request.method.upper() == "HEAD":
+                headers["Content-Length"] = str(len(attachment.data))
+            return Response(content=body, media_type=mime, headers=headers)
+
+        mcp.custom_route("/media/{message_id}/{sig}/{filename}", methods=["GET", "HEAD"])(serve_signed_media)
+        mcp.custom_route("/media/{message_id}/{sig}", methods=["GET", "HEAD"])(serve_signed_media)
 
     if active_audit is not None:
         secret_verifier = None
@@ -529,15 +639,25 @@ def create_server(
         allow_thumbnail_fallback: bool = True,
         max_bytes: int = DEFAULT_MAX_MEDIA_BYTES,
         include_binary_base64: bool = True,
+        max_dimension: int = DEFAULT_INLINE_MAX_DIMENSION,
+        original_resolution: bool = False,
+        include_image_content: bool = True,
     ) -> list[ContentBlock]:
         """Read a locally stored WhatsApp media attachment or thumbnail for a message.
 
-        Returns metadata JSON plus the attachment payload:
-        - Images (JPEG, PNG, GIF, WebP) and thumbnails -> MCP ImageContent
+        Returns metadata JSON (including a persistent signed `media_url` in HTTP mode and a
+        `display_hint`) plus the attachment payload:
+        - Images (JPEG, PNG, GIF, WebP) and thumbnails -> MCP ImageContent (downscaled to `max_dimension` px
+          for fast transfer unless `original_resolution=True`; `media_url` always serves full resolution)
         - Audio / voice notes (Opus/Ogg, M4A, MP3, WAV) -> MCP AudioContent
         - Text files (TXT, MD, CSV, JSON, HTML, VCF) -> decoded text content
         - Office documents (DOCX, PPTX, XLSX) -> extracted text (when available) plus embedded binary resource
         - Other binary files (PDF, video, ZIP, etc.) -> embedded binary resource (base64) when include_binary_base64=True
+
+        IMPORTANT: MCP ImageContent is visible to you (the model), NOT automatically shown to the user in
+        most chat UIs. To display a photo to the user on your FIRST reply without base64 decoding, embed
+        `![caption](media_url)` directly in Markdown (or follow `display_hint`). Do not call `get_media`
+        twice for the same message.
 
         Only reads files already stored locally in WhatsApp Desktop's container; never downloads from WhatsApp servers.
 
@@ -545,8 +665,11 @@ def create_server(
             message_id: Numeric message_id from get_messages, search_messages, get_message_context, or get_recent_activity.
             thumbnail: If True, return the local thumbnail preview instead of the full media file (useful for videos or large files).
             allow_thumbnail_fallback: If True (default) and the full file is not downloaded locally, return the local thumbnail preview if available.
-            max_bytes: Maximum file size in bytes to read (default 5 MiB, max 20 MiB). Larger files return metadata only.
+            max_bytes: Maximum file size in bytes to inline via base64 (default 5 MiB, max 20 MiB). Larger files still receive `media_url` in HTTP mode up to 50 MiB.
             include_binary_base64: If True (default), include a base64 EmbeddedResource for non-image/non-audio binary files (PDF, Office docs, video, etc.). Set False to return metadata and extracted text only.
+            max_dimension: Max pixel dimension for the inline ImageContent vision preview (default 1280). Set 0 or original_resolution=True to disable resizing.
+            original_resolution: If True, return full untouched original bytes in ImageContent instead of a resized vision preview (useful for reading tiny text/receipts).
+            include_image_content: If True (default), include ImageContent so the model can see the image. Set False to return only metadata and `media_url`.
         """
         try:
             attachment = repo.get_media(
@@ -558,23 +681,105 @@ def create_server(
         except ValueError as exc:
             raise ToolError(str(exc)) from exc
 
+        meta = attachment.to_metadata_dict()
+        mime = attachment.mime_type or "application/octet-stream"
+        is_inline_image = mime in INLINE_IMAGE_MIME_TYPES
+
+        # Mint a persistent signed URL whenever HTTP media serving is enabled
+        can_serve_http = (
+            media_signer is not None
+            and (
+                (attachment.status == "ok" and attachment.data is not None)
+                or (
+                    attachment.status == "too_large"
+                    and attachment.full_media_downloaded
+                    and (attachment.size_bytes or 0) <= HTTP_MAX_MEDIA_BYTES
+                )
+            )
+        )
+        media_url: str | None = None
+        if can_serve_http and media_signer is not None:
+            media_url, expires_at = media_signer.mint_url(
+                message_id=message_id,
+                filename=attachment.filename,
+                mime_type=mime,
+                thumbnail=attachment.is_thumbnail,
+            )
+            meta["media_url"] = media_url
+            if expires_at is not None:
+                meta["media_url_expires_at"] = expires_at
+
+        # Prepare inline vision preview (optionally downscaled for speed; media_url always has full-res original)
+        inline_image_bytes: bytes | None = None
+        inline_image_mime: str = mime
+        if (
+            attachment.status == "ok"
+            and is_inline_image
+            and attachment.data is not None
+            and include_image_content
+        ):
+            if not original_resolution and max_dimension > 0:
+                preview_bytes, preview_mime, was_resized = resize_image_for_preview(
+                    attachment.data, mime, max_dimension=max_dimension
+                )
+                inline_image_bytes = preview_bytes
+                inline_image_mime = preview_mime
+                if was_resized:
+                    meta["inline_preview_resized"] = True
+                    meta["inline_preview_bytes"] = len(preview_bytes)
+                    meta["inline_preview_max_dimension"] = max_dimension
+            else:
+                inline_image_bytes = attachment.data
+
+        # Attach unambiguous display instructions so models show photos on the FIRST turn
+        if attachment.status == "ok" or media_url:
+            alt_text = (attachment.caption or attachment.filename or "WhatsApp photo").replace("]", ")").strip()[:80]
+            if is_inline_image:
+                if media_url:
+                    meta["display_hint"] = (
+                        "IMPORTANT: MCP ImageContent is visible to you (the model) for analysis, "
+                        "NOT automatically shown to the user in most chat UIs. "
+                        f"To display the full-resolution photo to the user immediately in your reply, "
+                        f"embed it in Markdown: ![{alt_text}]({media_url}) . "
+                        "Do NOT call get_media again for this message. Only if your host UI blocks external "
+                        "Markdown images should you decode the returned image once into a file and attach it."
+                    )
+                else:
+                    local_hint = (
+                        f" Reference `{attachment.local_path}` directly (e.g. ![{alt_text}]({attachment.local_path})) "
+                        "if your client renders local paths; otherwise"
+                        if attachment.local_path
+                        else ""
+                    )
+                    meta["display_hint"] = (
+                        "IMPORTANT: MCP ImageContent is visible to you (the model) for analysis, "
+                        f"NOT automatically shown to the user in all chat UIs.{local_hint} "
+                        "decode the returned image once into a file and attach it in your reply. "
+                        "Do NOT call get_media twice for the same message."
+                    )
+            elif media_url:
+                link_label = attachment.filename or f"{attachment.message_type} attachment"
+                meta["display_hint"] = (
+                    f"Share this direct link so the user can view or download the attachment: "
+                    f"[{link_label}]({media_url}) . Do NOT call get_media again for this message."
+                )
+
         blocks: list[ContentBlock] = [
             TextContent(
                 type="text",
-                text=json.dumps(attachment.to_metadata_dict(), indent=2, ensure_ascii=False),
+                text=json.dumps(meta, indent=2, ensure_ascii=False),
             )
         ]
 
         if attachment.status != "ok":
             return blocks
 
-        mime = attachment.mime_type or "application/octet-stream"
-        if mime in INLINE_IMAGE_MIME_TYPES and attachment.data is not None:
+        if is_inline_image and inline_image_bytes is not None:
             blocks.append(
                 ImageContent(
                     type="image",
-                    data=base64.b64encode(attachment.data).decode("ascii"),
-                    mime_type=mime,
+                    data=base64.b64encode(inline_image_bytes).decode("ascii"),
+                    mime_type=inline_image_mime,
                 )
             )
         elif mime.startswith("audio/") and attachment.data is not None:
@@ -585,7 +790,7 @@ def create_server(
                     mime_type=mime,
                 )
             )
-        else:
+        elif not is_inline_image:
             if attachment.text_content is not None:
                 blocks.append(TextContent(type="text", text=attachment.text_content))
             if (

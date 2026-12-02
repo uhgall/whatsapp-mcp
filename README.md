@@ -11,7 +11,8 @@ Built on the official MCP Python SDK (`mcp` v2), it supports both local **`stdio
 - **Strictly read-only & WAL-safe:** Opens `ChatStorage.sqlite`, `ContactsV2.sqlite`, and `LID.sqlite` with `mode=ro` and `PRAGMA query_only = ON` using short-lived connections per query, so WhatsApp's WAL checkpoints cleanly and new messages appear immediately. No messages can be sent, edited, or deleted.
 - **Full `@lid` & contact name resolution:** Modern WhatsApp stores many DMs and group senders as `@lid` identifiers. This server cross-links `ContactsV2.sqlite`, `LID.sqlite` (`ZWAZACCOUNT`), `ZWAPROFILEPUSHNAME`, and `ZWACHATSESSION` so group chats and DMs display real contact names and phone numbers.
 - **Rich message & media support:** Reads text messages, media captions (`ZWAMEDIAITEM.ZTITLE`), images/audio/documents/stickers via `get_media`, locations, vCards, reply references (`parent_message_id`), starred flags, and converts Apple CoreData timestamps to ISO-8601 UTC.
-- **Built-in Activity Log Viewer (`/logs`):** Persists every MCP tool call & resource read to a local SQLite audit log with per-agent breakdowns, latency/volume charts, search/filtering, and inline media previews (`http://127.0.0.1:8765/logs` locally without login, passphrase-protected remotely).
+- **Instant inline photos in cloud chats (persistent HMAC-signed media URLs):** In HTTP mode, `get_media` mints permanent, non-enumerable HMAC-SHA256 signed URLs (`/media/<id>/<sig>/<filename>`) backed by a persistent `0600` local key so embedded photos stay accessible in chat history across restarts (with instant revocation via `--reset-media-key`). Large images are automatically downscaled via macOS `sips` for fast LLM vision previews while the signed URL serves the untouched full-resolution original.
+- **Built-in Activity Log Viewer (`/logs`):** Persists every MCP tool call, resource read, and signed `/media/` fetch to a local SQLite audit log with per-agent breakdowns, latency/volume charts, a **Recently Accessed Media** gallery, `Media only` filtering, and inline image previews (`http://127.0.0.1:8765/logs` locally without login, passphrase-protected remotely).
 - **Ready for cloud AI agents out of the box:** Includes a self-hosted **OAuth 2.1** authorization server (RFC 8414, RFC 9728, RFC 7591 Dynamic Client Registration, PKCE `S256`, rotating refresh tokens, revocation) with a local browser passphrase approval screen, plus an optional static Bearer token mode (`--api-key`).
 
 ---
@@ -122,7 +123,7 @@ All tools are annotated with `readOnlyHint=True`, `destructiveHint=False`, `idem
 | `get_messages` | Read messages from a chat chronologically with `limit`/`offset`, `after`/`before` ISO-8601 date filters, `sender` filter (name, phone, JID, or `"me"`), `include_system`, and `oldest_first`. |
 | `search_messages` | Search message text and media captions across all chats or one chat (`query`, `exact_phrase`, `sender`, `after`/`before`, `message_type`, `starred_only`). |
 | `get_message_context` | Fetch `before_count` and `after_count` messages surrounding a `message_id` returned by `search_messages`. |
-| `get_media` | Retrieve downloaded media attachments (images, audio, PDFs, documents, stickers, thumbnails) for a `message_id`. |
+| `get_media` | Retrieve downloaded media attachments (images, audio, PDFs, documents, stickers, thumbnails) for a `message_id`. Returns a persistent signed `media_url` in HTTP mode, clear `display_hint`, and a fast vision preview (`max_dimension=1280` by default, or `original_resolution=True`). |
 | `search_contacts` | Search unified contacts across `ContactsV2.sqlite`, `LID.sqlite`, push names, and direct chats (includes `direct_chat_id`). |
 | `get_recent_activity` | Return messages across all chats from the last `hours` (default `24`), grouped by chat, optionally `unread_only=True`. |
 | `get_stats` | Database overview: chat counts by type, total/sent message counts, date span, and top most active chats. |
@@ -158,6 +159,10 @@ CLI flags override environment variables (automatically loaded from `local/.env`
 | `--audit-log-db` | `WHATSAPP_MCP_AUDIT_LOG_DB` | `~/.config/whatsapp-mcp/audit_log.sqlite` | SQLite file recording agent requests, responses, and stats (`start-remote.sh` defaults to `local/audit_log.sqlite`). |
 | `--no-audit-log` | `WHATSAPP_MCP_AUDIT_LOG` | `false` | Disable persistent audit logging and the `/logs` HTML viewer. |
 | `--view-logs` | — | `false` | Launch the standalone localhost Activity Log Viewer (`http://127.0.0.1:8765/logs`) without starting the MCP endpoint (add `--open` to open in browser). |
+| `--media-key-file` | `WHATSAPP_MCP_MEDIA_KEY_FILE` | `~/.config/whatsapp-mcp/media_signing.key` | Persistent `0600` HMAC key file for signed `/media/` URLs (`start-remote.sh` defaults to `local/media_signing.key`). |
+| `--media-url-ttl` | `WHATSAPP_MCP_MEDIA_URL_TTL` | `0` | Lifetime in seconds for signed `/media/` URLs (`0` = permanent so photos stay visible in chats across restarts). |
+| `--no-media-urls` | `WHATSAPP_MCP_MEDIA_URLS` | `false` | Disable signed HTTP `/media/` URLs completely. |
+| `--reset-media-key` | — | `false` | Rotate the media signing key, immediately invalidating all previously minted `/media/` URLs. |
 
 ---
 
@@ -185,11 +190,12 @@ uv run pytest -v
 ```text
 whatsapp-mcp/
 ├── src/whatsapp_mcp/
-│   ├── db.py          # Read-only SQLite repository, media loader & @lid/contact resolver
+│   ├── db.py          # Read-only SQLite repository, media loader, sips resizer & @lid resolver
+│   ├── media_urls.py  # Persistent HMAC-SHA256 signed media URL signer & verifier
 │   ├── oauth.py       # Self-hosted OAuth 2.1 provider & passphrase approval UI
-│   ├── audit.py       # Persistent SQLite audit logger & agent identity resolver
+│   ├── audit.py       # Persistent SQLite audit logger, media gallery & agent resolver
 │   ├── audit_ui.py    # Built-in HTML Activity Log Viewer (/logs) & JSON API
-│   ├── server.py      # MCPServer tools, resources, and ASGI app builder
+│   ├── server.py      # MCPServer tools, resources, /media/ handler, and ASGI app builder
 │   └── __main__.py    # CLI entrypoint
 ├── tests/
 │   └── test_whatsapp_mcp.py

@@ -21,6 +21,7 @@ from starlette.testclient import TestClient
 from whatsapp_mcp.audit import AuditLogger
 from whatsapp_mcp.audit_ui import build_standalone_viewer_app
 from whatsapp_mcp.db import APPLE_EPOCH_OFFSET, WhatsAppRepository, apple_ts_to_iso, iso_to_apple_ts
+from whatsapp_mcp.media_urls import MediaURLSigner
 from whatsapp_mcp.oauth import LocalOAuthProvider
 from whatsapp_mcp.server import build_http_app, create_server
 
@@ -1306,5 +1307,208 @@ def test_standalone_viewer_localhost_only(sample_whatsapp_dir: Path, tmp_path: P
             headers={"Host": "evil.example.com", "X-Forwarded-For": "203.0.113.1"},
         )
         assert r_remote.status_code == 403
+
+
+def _make_synthetic_png(width: int, height: int, *, noisy: bool = False) -> bytes:
+    """Create a valid RGB PNG of arbitrary dimensions using stdlib only (no Pillow)."""
+    import random
+    import struct
+    import zlib
+
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    rng = random.Random(42) if noisy else None
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)  # filter type 0
+        if rng is not None:
+            raw_rows.extend(rng.randbytes(width * 3))
+        else:
+            row_val = (y * 7) % 256
+            raw_rows.extend(bytes([(x * 3 + row_val) % 256 for x in range(width * 3)]))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), level=1)
+    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+
+
+@pytest.mark.anyio
+async def test_signed_media_urls_permanent_revocable_and_audited(
+    sample_whatsapp_dir: Path, tmp_path: Path
+) -> None:
+    # Overwrite sample photo with valid PNG bytes
+    png_bytes = _make_synthetic_png(64, 64)
+    photo_path = sample_whatsapp_dir / "Message" / "Media" / "alice" / "photo.jpg"
+    photo_path.write_bytes(png_bytes)
+
+    public_url = "https://wa-media-test.ngrok-free.app"
+    key_file = tmp_path / "media_signing.key"
+    audit_db = tmp_path / "media_audit.sqlite"
+    signer = MediaURLSigner(public_url=public_url, key_path=key_file, ttl_seconds=0)
+
+    mcp, _ = create_server(
+        db_dir=sample_whatsapp_dir,
+        media_signer=signer,
+        audit_log_path=audit_db,
+    )
+    app = build_http_app(
+        mcp,
+        transport="streamable-http",
+        api_key="test-api-key",
+        public_url=public_url,
+        allow_any_host=True,
+    )
+
+    # 1. Call get_media -> returns permanent signed media_url and clear display_hint
+    call_res = await mcp.call_tool("get_media", {"message_id": 102})
+    assert not call_res.is_error
+    meta = json.loads(call_res.content[0].text)
+    assert meta["status"] == "ok"
+    assert "media_url" in meta
+    assert "media_url_expires_at" not in meta  # indefinite!
+    assert "display_hint" in meta
+    assert meta["media_url"] in meta["display_hint"]
+    assert "Do NOT call get_media again" in meta["display_hint"]
+
+    signed_url = meta["media_url"]
+    parsed = urlparse(signed_url)
+    assert parsed.path.startswith("/media/102/")
+    sig_segment = parsed.path.split("/")[3]
+
+    with TestClient(app, base_url=public_url, client=("127.0.0.1", 55555)) as client:
+        # 2. Signed URL serves exact untouched original bytes without Bearer auth
+        r = client.get(
+            parsed.path,
+            headers={
+                "Host": "wa-media-test.ngrok-free.app",
+                "User-Agent": "OpenAI-Image-Proxy/1.0",
+                "X-Forwarded-For": "198.51.100.77",
+            },
+        )
+        assert r.status_code == 200
+        assert r.content == png_bytes
+        assert r.headers["content-security-policy"] == "default-src 'none'"
+        assert "immutable" in r.headers["cache-control"]
+        assert r.headers["x-content-type-options"] == "nosniff"
+
+        # 3. HEAD request works with Content-Length and empty body
+        r_head = client.head(parsed.path, headers={"Host": "wa-media-test.ngrok-free.app"})
+        assert r_head.status_code == 200
+        assert r_head.content == b""
+        assert int(r_head.headers["content-length"]) == len(png_bytes)
+
+        # 4. Tampered signature, wrong message_id, or wrong thumb flag -> 403
+        assert client.get(f"/media/102/tampered-sig/photo.png").status_code == 403
+        assert client.get(f"/media/101/{sig_segment}/photo.png").status_code == 403
+        assert client.get(f"{parsed.path}?thumb=1").status_code == 403
+
+        # 5. Audit log recorded media_url_fetch without leaking signature, and gallery aggregates it
+        events = client.get(
+            "/api/logs?media_only=1", headers={"Host": "127.0.0.1:8765"}
+        ).json()
+        actions = [e["action"] for e in events["events"]]
+        assert "media_url_fetch" in actions
+        assert "get_media" in actions
+        fetch_ev = next(e for e in events["events"] if e["action"] == "media_url_fetch")
+        assert fetch_ev["agent_name"] == "OpenAI Image Proxy"
+        assert sig_segment not in json.dumps(fetch_ev)
+
+        gallery = client.get(
+            "/api/logs/media-gallery", headers={"Host": "127.0.0.1:8765"}
+        ).json()
+        assert len(gallery["items"]) == 1
+        item = gallery["items"][0]
+        assert item["message_id"] == 102
+        assert item["tool_calls"] == 1
+        assert item["url_fetches"] == 1
+        assert item["media_url"] == signed_url
+
+    # 6. Simulate server restart: new signer loading same key_file STILL validates signed_url!
+    signer2 = MediaURLSigner(public_url=public_url, key_path=key_file, ttl_seconds=0)
+    mcp2, _ = create_server(db_dir=sample_whatsapp_dir, media_signer=signer2, enable_audit_log=False)
+    app2 = build_http_app(mcp2, transport="streamable-http", public_url=public_url, allow_any_host=True)
+    with TestClient(app2, base_url=public_url) as client2:
+        assert client2.get(parsed.path).status_code == 200
+
+        # 7. Rotating key immediately invalidates prior signed URLs
+        signer2.reset_key()
+        assert client2.get(parsed.path).status_code == 403
+
+
+def test_signed_media_url_expiry(tmp_path: Path) -> None:
+    signer = MediaURLSigner(
+        public_url="https://example.ngrok-free.app",
+        key_path=tmp_path / "exp.key",
+        ttl_seconds=60,
+    )
+    url, exp_iso = signer.mint_url(message_id=42, filename="pic.jpg", mime_type="image/jpeg")
+    assert exp_iso is not None
+    parsed = urlparse(url)
+    sig = parsed.path.split("/")[3]
+    exp = int(parse_qs(parsed.query)["exp"][0])
+
+    ok, err = signer.verify(message_id=42, sig=sig, exp=exp)
+    assert ok and err is None
+
+    # Missing exp rejected when ttl_seconds > 0
+    ok_no_exp, _ = signer.verify(message_id=42, sig=sig, exp=None)
+    assert not ok_no_exp
+
+    # Expired timestamp rejected
+    past_sig = signer._compute_sig(message_id=42, thumbnail=False, exp=1000)
+    ok_past, reason = signer.verify(message_id=42, sig=past_sig, exp=1000)
+    assert not ok_past and reason == "Media URL has expired"
+
+
+@pytest.mark.anyio
+async def test_get_media_vision_preview_resize_and_options(
+    sample_whatsapp_dir: Path, tmp_path: Path
+) -> None:
+    import shutil
+
+    # Create a realistic high-entropy 1000x800 PNG (~2.4 MB < 5 MiB) so sips downscales it cleanly
+    large_png = _make_synthetic_png(1000, 800, noisy=True)
+    photo_path = sample_whatsapp_dir / "Message" / "Media" / "alice" / "photo.jpg"
+    photo_path.write_bytes(large_png)
+
+    signer = MediaURLSigner(
+        public_url="https://wa-resize-test.ngrok-free.app",
+        key_path=tmp_path / "resize.key",
+    )
+    mcp, _ = create_server(db_dir=sample_whatsapp_dir, media_signer=signer, enable_audit_log=False)
+
+    # Default get_media downscales inline vision preview (when sips is available on macOS)
+    res_preview = await mcp.call_tool("get_media", {"message_id": 102, "max_dimension": 640})
+    meta_preview = json.loads(res_preview.content[0].text)
+    assert len(res_preview.content) == 2
+    assert res_preview.content[1].type == "image"
+    if shutil.which("sips"):
+        assert meta_preview["inline_preview_resized"] is True
+        assert meta_preview["inline_preview_bytes"] < len(large_png)
+        decoded_preview = base64.b64decode(res_preview.content[1].data)
+        assert len(decoded_preview) == meta_preview["inline_preview_bytes"]
+
+    # original_resolution=True returns exact untouched original bytes
+    res_orig = await mcp.call_tool("get_media", {"message_id": 102, "original_resolution": True})
+    meta_orig = json.loads(res_orig.content[0].text)
+    assert not meta_orig.get("inline_preview_resized")
+    assert base64.b64decode(res_orig.content[1].data) == large_png
+
+    # include_image_content=False returns metadata + media_url only (zero base64!)
+    res_meta_only = await mcp.call_tool("get_media", {"message_id": 102, "include_image_content": False})
+    assert len(res_meta_only.content) == 1
+    meta_only = json.loads(res_meta_only.content[0].text)
+    assert "media_url" in meta_only
+
+    # Without media_signer (stdio mode), display_hint references local_path
+    mcp_local, _ = create_server(db_dir=sample_whatsapp_dir, enable_audit_log=False)
+    res_local = await mcp_local.call_tool("get_media", {"message_id": 102, "original_resolution": True})
+    meta_local = json.loads(res_local.content[0].text)
+    assert "media_url" not in meta_local
+    assert "display_hint" in meta_local
+    assert str(photo_path) in meta_local["display_hint"]
+
 
 

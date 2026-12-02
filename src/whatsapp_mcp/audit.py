@@ -41,8 +41,9 @@ DEFAULT_AUDIT_LOG_PATH = Path("~/.config/whatsapp-mcp/audit_log.sqlite").expandu
 MAX_STORED_RESPONSE_CHARS = 131_072  # 128 KiB JSON cap per event
 MAX_SNIFF_BODY_BYTES = 16_384  # Only peek tiny JSON-RPC initialize bodies
 
-# Friendly display names for known AI clients / User-Agents / redirect hosts
+# Friendly display names for known AI clients / User-Agents / redirect hosts / media proxies
 _KNOWN_AGENT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"openai[-_\s]?image|oai[-_\s]?image", re.I), "OpenAI Image Proxy"),
     (re.compile(r"chatgpt|openai", re.I), "ChatGPT"),
     (re.compile(r"claude[-_\s]?desktop", re.I), "Claude Desktop"),
     (re.compile(r"claude[-_\s]?code", re.I), "Claude Code"),
@@ -61,6 +62,13 @@ _KNOWN_AGENT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"python-httpx|httpx", re.I), "Python (httpx)"),
     (re.compile(r"python-requests", re.I), "Python (requests)"),
     (re.compile(r"\bcurl/", re.I), "curl"),
+)
+
+_BROWSER_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"edg/", re.I), "Browser (Edge)"),
+    (re.compile(r"firefox/", re.I), "Browser (Firefox)"),
+    (re.compile(r"chrome/|crios/", re.I), "Browser (Chrome)"),
+    (re.compile(r"safari/", re.I), "Browser (Safari)"),
 )
 
 
@@ -431,6 +439,44 @@ async def resolve_agent_identity(
     )
 
 
+def resolve_http_media_agent(headers: dict[str, str], remote_ip: str | None = None) -> AgentIdentity:
+    """Identify the caller (image proxy, browser, AI client) fetching a signed /media/ URL."""
+    lower = {k.lower(): v for k, v in headers.items()}
+    ua = (lower.get("user-agent") or "").strip()
+    referer = (lower.get("referer") or "").strip()
+    xff = (lower.get("x-forwarded-for") or "").split(",")[0].strip()
+    ip = xff or remote_ip
+
+    meta: dict[str, Any] = {"transport": "http-media"}
+    if ip:
+        meta["remote_ip"] = ip
+    if ua:
+        meta["user_agent"] = ua
+    if referer:
+        # Store only scheme + host from referer to avoid leaking query parameters
+        parsed_ref = urlparse(referer)
+        if parsed_ref.netloc:
+            meta["referer_host"] = parsed_ref.netloc
+
+    friendly = _friendly_agent_name(ua, referer)
+    if not friendly and ua:
+        for pat, label in _BROWSER_PATTERNS:
+            if pat.search(ua):
+                ref_host = meta.get("referer_host")
+                friendly = f"{label} · {ref_host}" if ref_host else label
+                break
+    if not friendly:
+        friendly = (ua.split()[0][:48] if ua else None) or "Media Client"
+
+    slug = re.sub(r"[^a-z0-9._-]+", "-", friendly.lower()).strip("-") or "media"
+    return AgentIdentity(
+        agent_id=f"media:{slug}",
+        agent_name=friendly[:80],
+        source="user_agent" if ua else "unknown",
+        meta=meta,
+    )
+
+
 def summarize_request(kind: str, action: str, arguments: dict[str, Any]) -> str:
     """Create a concise human-readable summary of what the agent requested."""
     if kind == "resource":
@@ -634,9 +680,15 @@ def serialize_and_summarize_response(
             mime = media_meta.get("mime_type") or media_meta.get("message_type") or "media"
             sz = media_meta.get("size_bytes")
             thumb_tag = " (thumbnail)" if media_meta.get("is_thumbnail") else ""
+            resized_tag = ""
+            if media_meta.get("inline_preview_resized") and isinstance(
+                media_meta.get("inline_preview_bytes"), int
+            ):
+                resized_tag = f" → preview {_format_bytes(int(media_meta['inline_preview_bytes']))}"
+            url_tag = " · link" if media_meta.get("media_url") else ""
             if status == "ok":
                 sz_str = f" · {_format_bytes(int(sz))}" if isinstance(sz, int) else ""
-                summary = f"{mime}{thumb_tag}{sz_str}"
+                summary = f"{mime}{thumb_tag}{sz_str}{resized_tag}{url_tag}"
                 items_returned = 1
             else:
                 summary = f"Media {status}: {media_meta.get('note', '')[:80]}".strip()
@@ -855,6 +907,7 @@ class AuditLogger:
         status: str | None = None,
         query: str | None = None,
         hours: float | None = None,
+        media_only: bool = False,
         limit: int = 50,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -867,6 +920,8 @@ class AuditLogger:
             cutoff = time.time() - (hours * 3600.0)
             where.append("timestamp >= ?")
             params.append(cutoff)
+        if media_only:
+            where.append("action IN ('get_media', 'media_url_fetch')")
         if agent_id:
             where.append("agent_id = ?")
             params.append(agent_id)
@@ -1109,6 +1164,95 @@ class AuditLogger:
             "actions": actions,
             "timeline": buckets,
         }
+
+    def list_media_gallery(
+        self,
+        *,
+        hours: float | None = None,
+        limit: int = 24,
+    ) -> list[dict[str, Any]]:
+        """Aggregate recently accessed media attachments across get_media and media_url_fetch events."""
+        where = ["action IN ('get_media', 'media_url_fetch')", "status = 'ok'"]
+        params: list[Any] = []
+        if hours is not None and hours > 0:
+            where.append("timestamp >= ?")
+            params.append(time.time() - hours * 3600.0)
+
+        where_sql = "WHERE " + " AND ".join(where)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT timestamp_iso, agent_id, agent_name, action, request_json, response_json
+                FROM audit_events
+                {where_sql}
+                ORDER BY timestamp DESC, id DESC
+                LIMIT 500
+                """,
+                params,
+            ).fetchall()
+
+        by_msg: dict[int, dict[str, Any]] = {}
+        for row in rows:
+            try:
+                resp = json.loads(row["response_json"])
+            except Exception:
+                continue
+            if not isinstance(resp, dict):
+                continue
+            meta = resp.get("media_metadata") if isinstance(resp.get("media_metadata"), dict) else resp
+            if not isinstance(meta, dict):
+                continue
+            if meta.get("status") not in (None, "ok"):
+                continue
+            mid = meta.get("message_id")
+            if mid is None:
+                try:
+                    req = json.loads(row["request_json"])
+                    mid = req.get("message_id") if isinstance(req, dict) else None
+                except Exception:
+                    mid = None
+            if not isinstance(mid, int):
+                continue
+
+            entry = by_msg.get(mid)
+            if entry is None:
+                if len(by_msg) >= max(1, min(int(limit), 60)):
+                    continue
+                entry = {
+                    "message_id": mid,
+                    "chat_name": meta.get("chat_name"),
+                    "sender_name": meta.get("sender_name"),
+                    "message_type": meta.get("message_type") or "media",
+                    "mime_type": meta.get("mime_type"),
+                    "filename": meta.get("filename"),
+                    "caption": meta.get("caption"),
+                    "size_bytes": meta.get("size_bytes"),
+                    "is_thumbnail": bool(meta.get("is_thumbnail")),
+                    "media_url": meta.get("media_url"),
+                    "last_accessed": row["timestamp_iso"],
+                    "tool_calls": 0,
+                    "url_fetches": 0,
+                    "agents": [],
+                }
+                by_msg[mid] = entry
+
+            # Enrich missing fields from older events (e.g. media_url minted on get_media)
+            for key in ("chat_name", "sender_name", "mime_type", "filename", "caption", "size_bytes", "media_url"):
+                if not entry.get(key) and meta.get(key):
+                    entry[key] = meta[key]
+            if not meta.get("is_thumbnail"):
+                entry["is_thumbnail"] = False
+
+            if row["action"] == "media_url_fetch":
+                entry["url_fetches"] += 1
+            else:
+                entry["tool_calls"] += 1
+
+            aname = row["agent_name"]
+            if aname and aname not in entry["agents"]:
+                entry["agents"].append(aname)
+
+        return list(by_msg.values())
 
     def export_events(self, *, hours: float | None = None, limit: int = 5000) -> list[dict[str, Any]]:
         where_sql = ""

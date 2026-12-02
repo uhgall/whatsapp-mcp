@@ -21,3 +21,4 @@ local/
 *.sqlite-shm
 *.sqlite-wal
 *.log
+*.key

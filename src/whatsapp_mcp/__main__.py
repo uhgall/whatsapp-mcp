@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from whatsapp_mcp.audit import DEFAULT_AUDIT_LOG_PATH, AuditLogger
 from whatsapp_mcp.audit_ui import build_standalone_viewer_app
 from whatsapp_mcp.db import WhatsAppRepository
+from whatsapp_mcp.media_urls import DEFAULT_MEDIA_KEY_PATH, MediaURLSigner
 from whatsapp_mcp.oauth import DEFAULT_OAUTH_STATE_PATH, LocalOAuthProvider
 from whatsapp_mcp.server import build_http_app, create_server
 
@@ -122,6 +123,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="When used with --view-logs, automatically open the Activity Log Viewer in your browser.",
     )
+    parser.add_argument(
+        "--media-key-file",
+        default=os.environ.get("WHATSAPP_MCP_MEDIA_KEY_FILE", str(DEFAULT_MEDIA_KEY_PATH)),
+        help=f"Persistent 0600 HMAC key file for signed /media/ URLs (default: {DEFAULT_MEDIA_KEY_PATH}).",
+    )
+    parser.add_argument(
+        "--media-url-ttl",
+        type=int,
+        default=int(os.environ.get("WHATSAPP_MCP_MEDIA_URL_TTL", "0")),
+        help="Lifetime in seconds for signed /media/ URLs (default: 0 = permanent so photos stay visible in chats).",
+    )
+    parser.add_argument(
+        "--no-media-urls",
+        action="store_true",
+        default=not _env_bool("WHATSAPP_MCP_MEDIA_URLS", True),
+        help="Disable signed HTTP /media/ URLs in get_media responses.",
+    )
+    parser.add_argument(
+        "--reset-media-key",
+        action="store_true",
+        help="Rotate the media signing key, immediately invalidating all previously minted /media/ URLs.",
+    )
     return parser.parse_args(argv)
 
 
@@ -187,9 +210,28 @@ def main(argv: list[str] | None = None) -> None:
                 oauth_provider.reset_state()
                 print("Cleared all existing OAuth clients and tokens.", file=sys.stderr)
 
+    media_signer: MediaURLSigner | None = None
+    if args.reset_media_key and args.transport == "stdio":
+        if os.path.exists(args.media_key_file):
+            os.remove(args.media_key_file)
+            print(f"Rotated media signing key (removed {args.media_key_file})", file=sys.stderr)
+        return
+
+    if args.transport != "stdio" and args.public_url and not args.no_media_urls:
+        media_signer = MediaURLSigner(
+            public_url=args.public_url,
+            key_path=args.media_key_file,
+            secret=os.environ.get("WHATSAPP_MCP_MEDIA_SECRET") or None,
+            ttl_seconds=args.media_url_ttl,
+        )
+        if args.reset_media_key:
+            media_signer.reset_key()
+            print(f"Rotated media signing key at {media_signer.key_path}", file=sys.stderr)
+
     mcp, repo = create_server(
         db_dir=args.db_dir,
         oauth_provider=oauth_provider,
+        media_signer=media_signer,
         audit_log_path=args.audit_log_db,
         enable_audit_log=not args.no_audit_log,
         viewer_api_key=args.api_key,
@@ -222,7 +264,10 @@ def main(argv: list[str] | None = None) -> None:
 
     log_lines = ""
     if mcp.audit_logger is not None:
-        log_lines = f"\nLogs UI:  http://127.0.0.1:{args.port}/logs (DB: {mcp.audit_logger.db_path})"
+        log_lines += f"\nLogs UI:  http://127.0.0.1:{args.port}/logs (DB: {mcp.audit_logger.db_path})"
+    if media_signer is not None:
+        ttl_desc = f"TTL={media_signer.ttl_seconds}s" if media_signer.ttl_seconds > 0 else "permanent (HMAC-signed)"
+        log_lines += f"\nMedia:    {media_signer.public_url}/media/... ({ttl_desc}, key={media_signer.key_path})"
 
     print(
         f"Starting whatsapp-mcp ({args.transport}) on http://{args.host}:{args.port}{endpoint}\n"

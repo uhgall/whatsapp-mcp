@@ -6,7 +6,10 @@ import io
 import mimetypes
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -23,8 +26,11 @@ DEFAULT_MAX_MEDIA_BYTES = 5 * 1024 * 1024  # 5 MiB
 HARD_MAX_MEDIA_BYTES = 20 * 1024 * 1024  # 20 MiB
 MAX_TEXT_MEDIA_CHARS = 200_000
 MAX_OOXML_UNCOMPRESSED_BYTES = 10 * 1024 * 1024
+DEFAULT_INLINE_MAX_DIMENSION = 1280
+INLINE_RESIZE_MIN_BYTES = 350_000
 
 INLINE_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
+RESIZABLE_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
 
 EXTENSION_MIME_TYPES: dict[str, str] = {
     ".jpg": "image/jpeg",
@@ -241,6 +247,82 @@ def is_text_mime(mime_type: str | None) -> bool:
     }:
         return True
     return mt.endswith(("+json", "+xml"))
+
+
+def resize_image_for_preview(
+    data: bytes,
+    mime_type: str,
+    *,
+    max_dimension: int = DEFAULT_INLINE_MAX_DIMENSION,
+    quality: int = 82,
+) -> tuple[bytes, str, bool]:
+    """Downscale/compress large images for fast inline MCP ImageContent previews using macOS sips.
+
+    Returns (output_bytes, output_mime_type, was_resized). Always falls back cleanly to
+    the original bytes if sips is unavailable, the image is already small, or the output
+    isn't smaller than the input.
+    """
+    mt = mime_type.lower().split(";", 1)[0].strip()
+    if max_dimension <= 0 or mt not in RESIZABLE_IMAGE_MIME_TYPES:
+        return data, mime_type, False
+
+    sips_bin = shutil.which("sips")
+    if not sips_bin:
+        return data, mime_type, False
+
+    ext_map = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+    in_ext = ext_map.get(mt, ".img")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="wa_mcp_img_") as tmpdir:
+            in_path = Path(tmpdir) / f"in{in_ext}"
+            out_path = Path(tmpdir) / "out.jpg"
+            in_path.write_bytes(data)
+
+            probe = subprocess.run(
+                [sips_bin, "-g", "pixelWidth", "-g", "pixelHeight", str(in_path)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            w_match = re.search(r"pixelWidth:\s*(\d+)", probe.stdout)
+            h_match = re.search(r"pixelHeight:\s*(\d+)", probe.stdout)
+            width = int(w_match.group(1)) if w_match else 0
+            height = int(h_match.group(1)) if h_match else 0
+            needs_resample = max(width, height) > max_dimension
+            needs_compress = len(data) > INLINE_RESIZE_MIN_BYTES
+
+            if not needs_resample and not needs_compress:
+                return data, mime_type, False
+
+            cmd = [sips_bin]
+            if needs_resample:
+                cmd.extend(["--resampleHeightWidthMax", str(max_dimension)])
+            cmd.extend(
+                [
+                    "-s",
+                    "format",
+                    "jpeg",
+                    "-s",
+                    "formatOptions",
+                    str(max(40, min(quality, 95))),
+                    str(in_path),
+                    "--out",
+                    str(out_path),
+                ]
+            )
+            res = subprocess.run(cmd, capture_output=True, timeout=10, check=False)
+            if res.returncode != 0 or not out_path.is_file():
+                return data, mime_type, False
+
+            out_bytes = out_path.read_bytes()
+            if out_bytes and len(out_bytes) < len(data):
+                return out_bytes, "image/jpeg", True
+    except Exception:
+        return data, mime_type, False
+
+    return data, mime_type, False
 
 
 def _sniff_mime_type(header: bytes) -> str | None:
@@ -1668,10 +1750,11 @@ class WhatsAppRepository:
         thumbnail: bool = False,
         allow_thumbnail_fallback: bool = True,
         max_bytes: int = DEFAULT_MAX_MEDIA_BYTES,
+        hard_max_bytes: int = HARD_MAX_MEDIA_BYTES,
     ) -> MediaAttachment:
         """Read a locally stored WhatsApp media attachment or thumbnail for a message_id."""
         self._ensure_contact_cache()
-        effective_max = max(1024, min(int(max_bytes), HARD_MAX_MEDIA_BYTES))
+        effective_max = max(1024, min(int(max_bytes), int(hard_max_bytes)))
 
         with self._connect(self.chat_db_path) as conn:
             row = conn.execute(

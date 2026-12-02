@@ -683,6 +683,59 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     .media-preview img {{
       max-width: 100%; max-height: 280px; border-radius: 7px; object-fit: contain;
     }}
+    .media-link-bar {{
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px; margin-top: 10px; padding: 8px 10px; border-radius: 9px;
+      background: var(--bg-elev-2); border: 1px solid var(--border); font-size: 12px;
+    }}
+    .media-link-bar a {{
+      color: var(--accent); text-decoration: none; font-weight: 600;
+    }}
+    .media-link-bar a:hover {{ text-decoration: underline; }}
+
+    /* Recently Accessed Media Gallery */
+    .media-gallery-section {{ margin-bottom: 20px; }}
+    .media-gallery {{
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(215px, 1fr));
+      gap: 12px;
+    }}
+    .mg-card {{
+      background: var(--bg-elev); border: 1px solid var(--border);
+      border-radius: var(--radius); overflow: hidden; box-shadow: var(--shadow);
+      cursor: pointer; transition: all 0.16s ease; display: flex; flex-direction: column;
+    }}
+    .mg-card:hover {{ border-color: var(--border-strong); transform: translateY(-1px); }}
+    .mg-thumb {{
+      height: 132px; background: var(--code-bg); display: flex; align-items: center;
+      justify-content: center; overflow: hidden; border-bottom: 1px solid var(--border);
+      position: relative;
+    }}
+    .mg-thumb img {{ width: 100%; height: 100%; object-fit: cover; }}
+    .mg-file-icon {{
+      font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--text-muted);
+      padding: 8px 12px; border-radius: 8px; background: var(--bg-elev-2); border: 1px solid var(--border);
+      text-transform: uppercase;
+    }}
+    .mg-badge {{
+      position: absolute; top: 8px; right: 8px; font-size: 10.5px; font-weight: 700;
+      padding: 2px 7px; border-radius: 999px; background: rgba(10, 15, 29, 0.78);
+      color: #f8fafc; backdrop-filter: blur(4px);
+    }}
+    .mg-body {{ padding: 10px 12px; display: flex; flex-direction: column; gap: 4px; flex: 1; }}
+    .mg-title {{
+      font-size: 12.5px; font-weight: 700; color: var(--text);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }}
+    .mg-sub {{
+      font-size: 11px; color: var(--text-muted);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }}
+    .mg-foot {{
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      margin-top: auto; padding-top: 6px; font-size: 11px; color: var(--text-dim);
+    }}
+    .mg-foot a {{ color: var(--accent); text-decoration: none; font-weight: 600; }}
+    .mg-foot a:hover {{ text-decoration: underline; }}
 
     .meta-strip {{
       margin-top: 12px; padding: 9px 12px; border-radius: 9px;
@@ -793,6 +846,16 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
       </div>
     </div>
 
+    <div class="media-gallery-section" id="mediaGallerySection" style="display:none">
+      <div class="sec-head">
+        <div class="sec-title">
+          Recently Accessed Media
+          <span class="pill" id="mediaCountPill">0 items</span>
+        </div>
+      </div>
+      <div class="media-gallery" id="mediaGallery"></div>
+    </div>
+
     <div class="sec-head">
       <div class="sec-title">
         Request &amp; Response Feed
@@ -811,6 +874,7 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
       <select id="actionSelect" class="filter-sel" aria-label="Filter by tool">
         <option value="">All Tools &amp; Resources</option>
       </select>
+      <button id="mediaOnlyBtn" class="btn" title="Show only media tool calls and signed media URL fetches">Media only</button>
       <div class="seg" id="statusSeg" role="group" aria-label="Status filter">
         <button data-status="" class="active">All</button>
         <button data-status="ok">OK</button>
@@ -846,6 +910,7 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     agentId: "",
     action: "",
     status: "",
+    mediaOnly: false,
     query: "",
     limit: 50,
     offset: 0,
@@ -934,7 +999,7 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
 
   function actionClass(action, kind) {{
     if (kind === "resource") return "resource";
-    if (action === "get_media") return "media";
+    if (action === "get_media" || action === "media_url_fetch" || kind === "media") return "media";
     if (action.startsWith("search_")) return "search";
     if (action === "get_stats" || action === "get_recent_activity") return "stats";
     return "";
@@ -981,18 +1046,21 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
       if (state.agentId) evParams.set("agent_id", state.agentId);
       if (state.action) evParams.set("action", state.action);
       if (state.status) evParams.set("status", state.status);
+      if (state.mediaOnly) evParams.set("media_only", "1");
       if (state.query.trim()) evParams.set("q", state.query.trim());
       evParams.set("limit", String(state.limit));
       evParams.set("offset", String(state.offset));
 
-      const [stats, eventsData] = await Promise.all([
+      const [stats, eventsData, mediaGallery] = await Promise.all([
         apiGet("/api/logs/stats" + (hParam ? "?" + hParam : "")),
         apiGet("/api/logs?" + evParams.toString()),
+        apiGet("/api/logs/media-gallery" + (hParam ? "?" + hParam : "")),
       ]);
 
       state.lastStats = stats;
       state.lastEvents = eventsData;
       renderStats(stats);
+      renderMediaGallery(mediaGallery.items || []);
       renderEvents(eventsData);
       document.getElementById("lastUpdated").textContent = "Updated " + new Date().toLocaleTimeString();
       if (stats.db_path) {{
@@ -1210,11 +1278,64 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     }});
   }}
 
+  function renderMediaGallery(items) {{
+    const sec = document.getElementById("mediaGallerySection");
+    const grid = document.getElementById("mediaGallery");
+    const pill = document.getElementById("mediaCountPill");
+    if (!items || !items.length) {{
+      sec.style.display = "none";
+      grid.innerHTML = "";
+      return;
+    }}
+    sec.style.display = "block";
+    pill.textContent = items.length + (items.length === 1 ? " item" : " items");
+    grid.innerHTML = items.map((item) => {{
+      const isImg = item.mime_type && item.mime_type.startsWith("image/");
+      const thumbQ = item.is_thumbnail ? "?thumbnail=1" : "";
+      const thumbHtml = isImg
+        ? '<img src="/api/logs/media/' + encodeURIComponent(item.message_id) + thumbQ + '" alt="Media" loading="lazy" />'
+        : '<div class="mg-file-icon">' + esc((item.message_type || "file").slice(0, 12)) + "</div>";
+      const counts = [];
+      if (item.tool_calls > 0) counts.push(item.tool_calls + " tool");
+      if (item.url_fetches > 0) counts.push(item.url_fetches + " view" + (item.url_fetches === 1 ? "" : "s"));
+      const badge = counts.join(" · ") || "media";
+      const title = item.caption || item.filename || ("Message #" + item.message_id);
+      const sub = [item.chat_name, item.sender_name, item.size_bytes ? fmtBytes(item.size_bytes) : null].filter(Boolean).join(" · ");
+      const openHref = item.media_url
+        ? '<a href="' + esc(item.media_url) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">Open ↗</a>'
+        : '<span>' + esc(fmtRel(item.last_accessed)) + '</span>';
+      return (
+        '<div class="mg-card" data-mid="' + esc(item.message_id) + '" title="Click to filter feed to message #' + esc(item.message_id) + '">' +
+          '<div class="mg-thumb">' + thumbHtml + '<span class="mg-badge">' + esc(badge) + '</span></div>' +
+          '<div class="mg-body">' +
+            '<div class="mg-title">' + esc(title) + '</div>' +
+            '<div class="mg-sub">' + esc(sub) + '</div>' +
+            '<div class="mg-foot">' +
+              '<span>' + esc((item.agents || []).slice(0, 2).join(", ")) + '</span>' +
+              openHref +
+            '</div>' +
+          '</div>' +
+        '</div>'
+      );
+    }}).join("");
+
+    grid.querySelectorAll(".mg-card[data-mid]").forEach((card) => {{
+      card.addEventListener("click", () => {{
+        const mid = card.getAttribute("data-mid");
+        searchInput.value = mid;
+        state.query = mid;
+        searchClear.classList.add("show");
+        state.offset = 0;
+        refreshAll();
+      }});
+    }});
+  }}
+
   function hasReadableView(ev) {{
     if (ev.status !== "ok") return true;
     const r = ev.response;
     if (!r || typeof r !== "object") return false;
-    if (ev.action === "get_media" && r.media_metadata) return true;
+    if ((ev.action === "get_media" || ev.action === "media_url_fetch") && (r.media_metadata || r.message_id)) return true;
     if (Array.isArray(r.messages) || Array.isArray(r.chats) || Array.isArray(r.contacts)) return true;
     if (ev.action === "get_stats" || ev.action === "get_chat_info") return true;
     return false;
@@ -1229,17 +1350,21 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
       return '<pre class="json-view">' + esc(String(r)) + "</pre>";
     }}
 
-    // get_media readable view with inline image preview!
-    if (ev.action === "get_media" && r.media_metadata) {{
-      const m = r.media_metadata;
+    // get_media & media_url_fetch readable view with inline image preview & signed URL link!
+    if ((ev.action === "get_media" || ev.action === "media_url_fetch") && (r.media_metadata || r.message_id)) {{
+      const m = r.media_metadata || r;
+      const previewInfo = m.inline_preview_resized && m.inline_preview_bytes != null
+        ? fmtBytes(m.inline_preview_bytes) + " (downscaled from " + fmtBytes(m.size_bytes) + ")"
+        : "";
       const rows = [
-        ["status", m.status],
+        ["status", m.status || "ok"],
         ["chat", m.chat_name],
         ["sender", m.sender_name],
-        ["type", m.message_type + (m.is_thumbnail ? " (thumbnail)" : "")],
+        ["type", (m.message_type || "media") + (m.is_thumbnail ? " (thumbnail)" : "")],
         ["mime_type", m.mime_type || "—"],
         ["filename", m.filename || "—"],
         ["size", m.size_bytes != null ? fmtBytes(m.size_bytes) : "—"],
+        ["vision_preview", previewInfo],
         ["caption", m.caption || "—"],
         ["note", m.note || ""],
       ].filter(([, v]) => v !== "" && v != null);
@@ -1248,8 +1373,17 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
         '<div class="kv-k">' + esc(k) + '</div><div class="kv-v">' + esc(v) + "</div>"
       ).join("") + "</div>";
 
+      if (m.media_url) {{
+        const expLabel = m.media_url_expires_at ? ("Expires " + fmtLocalTime(m.media_url_expires_at)) : "Permanent signed URL";
+        out +=
+          '<div class="media-link-bar">' +
+            '<span>' + esc(expLabel) + '</span>' +
+            '<a href="' + esc(m.media_url) + '" target="_blank" rel="noopener noreferrer">Open full-res media ↗</a>' +
+          '</div>';
+      }}
+
       const isImg = m.mime_type && m.mime_type.startsWith("image/");
-      if (m.status === "ok" && isImg && m.message_id) {{
+      if ((m.status === "ok" || m.status == null) && isImg && m.message_id) {{
         const thumbQ = m.is_thumbnail ? "?thumbnail=1" : "";
         out +=
           '<div class="media-preview">' +
@@ -1527,6 +1661,15 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
     refreshAll();
   }});
 
+  const mediaOnlyBtn = document.getElementById("mediaOnlyBtn");
+  mediaOnlyBtn.addEventListener("click", () => {{
+    state.mediaOnly = !state.mediaOnly;
+    mediaOnlyBtn.classList.toggle("btn-live", state.mediaOnly);
+    mediaOnlyBtn.classList.toggle("on", state.mediaOnly);
+    state.offset = 0;
+    refreshAll();
+  }});
+
   let searchDebounce = null;
   const searchInput = document.getElementById("searchInput");
   const searchClear = document.getElementById("searchClear");
@@ -1703,16 +1846,28 @@ def _build_viewer_handlers(
         ok, _ = guard.is_authorized(request)
         if not ok:
             return _unauthorized(request, is_html=False)
+        media_only = request.query_params.get("media_only", "").lower() in {"1", "true", "yes"}
         data = audit_logger.list_events(
             agent_id=request.query_params.get("agent_id") or None,
             action=request.query_params.get("action") or None,
             status=request.query_params.get("status") or None,
             query=request.query_params.get("q") or None,
             hours=_parse_float_param(request, "hours"),
+            media_only=media_only,
             limit=_parse_int_param(request, "limit", 50),
             offset=_parse_int_param(request, "offset", 0),
         )
         return JSONResponse(data, headers=VIEWER_API_HEADERS)
+
+    async def api_media_gallery(request: Request) -> Response:
+        ok, _ = guard.is_authorized(request)
+        if not ok:
+            return _unauthorized(request, is_html=False)
+        items = audit_logger.list_media_gallery(
+            hours=_parse_float_param(request, "hours"),
+            limit=_parse_int_param(request, "limit", 24),
+        )
+        return JSONResponse({"items": items}, headers=VIEWER_API_HEADERS)
 
     async def api_stats(request: Request) -> Response:
         ok, _ = guard.is_authorized(request)
@@ -1788,6 +1943,7 @@ def _build_viewer_handlers(
         "logs_logout": logs_logout,
         "api_logs": api_logs,
         "api_stats": api_stats,
+        "api_media_gallery": api_media_gallery,
         "api_export": api_export,
         "api_clear": api_clear,
         "api_media_preview": api_media_preview,
@@ -1810,6 +1966,7 @@ def register_audit_routes(
     mcp.custom_route("/logs/logout", methods=["POST"])(h["logs_logout"])
     mcp.custom_route("/api/logs", methods=["GET"])(h["api_logs"])
     mcp.custom_route("/api/logs/stats", methods=["GET"])(h["api_stats"])
+    mcp.custom_route("/api/logs/media-gallery", methods=["GET"])(h["api_media_gallery"])
     mcp.custom_route("/api/logs/export", methods=["GET"])(h["api_export"])
     mcp.custom_route("/api/logs/clear", methods=["POST"])(h["api_clear"])
     mcp.custom_route("/api/logs/media/{message_id}", methods=["GET"])(h["api_media_preview"])
@@ -1834,6 +1991,7 @@ def build_standalone_viewer_app(
             Route("/logs", h["logs_page"], methods=["GET"]),
             Route("/api/logs", h["api_logs"], methods=["GET"]),
             Route("/api/logs/stats", h["api_stats"], methods=["GET"]),
+            Route("/api/logs/media-gallery", h["api_media_gallery"], methods=["GET"]),
             Route("/api/logs/export", h["api_export"], methods=["GET"]),
             Route("/api/logs/clear", h["api_clear"], methods=["POST"]),
             Route("/api/logs/media/{message_id}", h["api_media_preview"], methods=["GET"]),
