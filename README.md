@@ -27,8 +27,35 @@ Built on the official MCP Python SDK (`mcp` v2), it supports both local **`stdio
 
 ## Installation
 
+### Quick Automated Setup (Recommended for macOS)
+
 ```bash
-git clone <your-repo-url> whatsapp-mcp
+git clone https://github.com/uhgall/whatsapp-mcp.git
+cd whatsapp-mcp
+./install.sh
+```
+
+`./install.sh` walks you through everything automatically (safe to re-run anytime):
+1. Checks/installs `uv` and `ngrok` (and prompts for your ngrok authtoken if missing).
+2. Runs `uv sync` and verifies Full Disk Access to WhatsApp's `ChatStorage.sqlite`.
+3. Creates `local/.env` (`0600`) with your chosen (or auto-generated) OAuth passphrase and optional static ngrok domain.
+4. Installs and starts a persistent macOS `launchd` LaunchAgent (`~/Library/LaunchAgents/com.whatsapp-mcp.remote.plist`) so `whatsapp-mcp` + `ngrok` stay up indefinitely with auto-start on login and auto-restart on crash.
+
+Manage the background service anytime:
+
+```bash
+./install.sh --status      # Check LaunchAgent, local/public health, and live URLs
+./install.sh --restart     # Restart after git pull or config edits
+./install.sh --reconfigure # Update local/.env passphrase, domain, or port
+./install.sh --uninstall   # Stop and remove the LaunchAgent (keeps local/ data)
+```
+
+> **Multiple Macs / multiple WhatsApp accounts:** Clone the repo on each Mac and run `./install.sh`. Use a distinct ngrok static domain (or separate ngrok account) per Mac so their tunnels don't collide. All secrets, OAuth state, and audit logs stay isolated in each machine's gitignored `local/` directory.
+
+### Manual Install
+
+```bash
+git clone https://github.com/uhgall/whatsapp-mcp.git
 cd whatsapp-mcp
 uv sync
 ```
@@ -199,6 +226,7 @@ whatsapp-mcp/
 │   └── __main__.py    # CLI entrypoint
 ├── tests/
 │   └── test_whatsapp_mcp.py
+├── install.sh         # Automated macOS installer & launchd service manager
 ├── start-remote.sh    # One-command ngrok + OAuth HTTP launcher
 ├── pyproject.toml
 └── local/             # Gitignored personal config, OAuth state DB, audit DB, and logs
