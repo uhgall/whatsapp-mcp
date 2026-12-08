@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import mimetypes
 import os
@@ -154,6 +155,125 @@ MESSAGE_TYPE_TO_CODES: dict[str, tuple[int, ...]] = {
 }
 
 SYSTEM_MESSAGE_TYPES = (6, 12, 19, 34)
+
+# WhatsApp Desktop often stores reactions / protocol stubs as base64 protobuf in
+# ZLASTMESSAGETEXT / ZTEXT. These must NOT be forwarded raw to agents.
+_BASE64_BLOB_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_EMOJI_RE = re.compile(
+    "(?:"
+    "[\U0001F300-\U0001F9FF\U0001FA00-\U0001FAFF"
+    "\U00002600-\U000026FF\U00002700-\U000027BF"
+    "\U0001F1E0-\U0001F1FF\u2764]"
+    "[\uFE0F\u200D]*"
+    ")+"
+)
+
+
+def _decode_protocol_blob(text: str) -> bytes | None:
+    """Return decoded bytes if `text` is a compact base64 protobuf blob, else None."""
+    s = text.strip()
+    # Real chat text almost always has spaces/punctuation; protocol blobs never do.
+    if len(s) < 64 or " " in s or "\n" in s or "\t" in s:
+        return None
+    if not _BASE64_BLOB_RE.fullmatch(s) or len(s) % 4 != 0:
+        return None
+    try:
+        raw = base64.b64decode(s, validate=True)
+    except Exception:
+        return None
+    if len(raw) < 16:
+        return None
+    # Protobuf stubs mix ASCII (JIDs/UUIDs) with NUL/control/high bytes.
+    has_binary = any(b < 9 or 13 < b < 32 or b > 126 for b in raw)
+    if not has_binary:
+        return None
+    return raw
+
+
+def _extract_blob_emojis(raw: bytes) -> list[str]:
+    decoded = raw.decode("utf-8", errors="ignore")
+    emojis: list[str] = []
+    for match in _EMOJI_RE.finditer(decoded):
+        token = match.group()
+        # Drop standalone variation selectors / ZWJ
+        if token in {"\ufe0f", "\u200d"}:
+            continue
+        if token not in emojis:
+            emojis.append(token)
+    return emojis
+
+
+def classify_protocol_blob(text: str | None) -> tuple[str, str | None] | None:
+    """If `text` is a WhatsApp protocol blob, return `(kind, emoji_or_none)`.
+
+    Kinds are single vocabulary words agents can interpret:
+    - ``reaction`` — reaction stub (often includes the emoji)
+    - ``poll`` — poll-related protocol payload
+    - ``protocol`` — other binary/protocol stub
+    """
+    if not text or not isinstance(text, str):
+        return None
+    raw = _decode_protocol_blob(text)
+    if raw is None:
+        return None
+
+    lowered = raw.lower()
+    emojis = _extract_blob_emojis(raw)
+    if emojis or b"@lid" in raw or b"reaction" in lowered:
+        return ("reaction", emojis[0] if emojis else None)
+    if b"poll" in lowered:
+        return ("poll", None)
+    return ("protocol", None)
+
+
+_HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
+
+# Message types that normally carry a file attachment in WhatsApp Desktop.
+ATTACHMENT_MESSAGE_TYPE_CODES = frozenset({1, 2, 3, 7, 8, 11, 15})
+
+MEDIA_NOT_DOWNLOADED_REMEDIATION = (
+    "Open this chat in WhatsApp Desktop and click/tap the attachment so Desktop downloads it. "
+    "Waiting will not help — large files often do not auto-download."
+)
+
+
+def looks_like_blob(text: str | None) -> bool:
+    """True for hashes, short base64 placeholders, or protocol stubs — not human message text."""
+    if not text or not isinstance(text, str):
+        return False
+    s = text.strip()
+    if not s:
+        return False
+    if classify_protocol_blob(s) is not None:
+        return True
+    if " " in s or "\n" in s or "\t" in s:
+        return False
+    if _HEX_HASH_RE.fullmatch(s):
+        return True
+    # Short base64 stubs WhatsApp uses for empty names / placeholders (e.g. ``IAA=``).
+    if len(s) <= 24 and "=" in s and _BASE64_BLOB_RE.fullmatch(s):
+        return True
+    return False
+
+
+def sanitize_whatsapp_text(text: str | None) -> str | None:
+    """Replace protocol stubs / hashes with agent-readable labels, or drop opaque blobs.
+
+    Examples: ``reaction``, ``reaction ❤️``, ``poll``, ``protocol``.
+    File hashes and short base64 placeholders become ``None``.
+    Normal human text is returned unchanged.
+    """
+    if text is None:
+        return None
+    classified = classify_protocol_blob(text)
+    if classified is not None:
+        kind, emoji = classified
+        if kind == "reaction" and emoji:
+            return f"{kind} {emoji}"
+        return kind
+    if looks_like_blob(text):
+        return None
+    return text
 
 
 def apple_ts_to_iso(ts: float | int | None) -> str | None:
@@ -525,12 +645,18 @@ class MediaAttachment:
             meta["size_bytes"] = self.size_bytes
         if self.status == "too_large":
             meta["max_bytes"] = self.max_bytes
+        # Explicit boolean agents can branch on (alias of full_media_downloaded).
+        meta["downloaded"] = bool(self.full_media_downloaded)
+        if self.status in {"not_downloaded", "no_media"}:
+            meta["downloaded"] = False
         if self.status == "ok":
             meta["resource_uri"] = f"whatsapp://media/{self.message_id}"
         if self.text_truncated:
             meta["text_truncated"] = True
         if self.note:
             meta["note"] = self.note
+        if self.status == "not_downloaded":
+            meta["remediation"] = MEDIA_NOT_DOWNLOADED_REMEDIATION
         return meta
 
 
@@ -558,7 +684,14 @@ class WhatsAppDBError(RuntimeError):
 class WhatsAppRepository:
     """Strictly read-only repository over macOS WhatsApp SQLite databases."""
 
-    def __init__(self, db_dir: str | Path | None = None, *, cache_ttl_seconds: float = 30.0) -> None:
+    def __init__(
+        self,
+        db_dir: str | Path | None = None,
+        *,
+        cache_ttl_seconds: float = 30.0,
+        search_index: Any | None = None,
+        search_index_path: str | Path | None = None,
+    ) -> None:
         self.db_dir = resolve_db_dir(db_dir)
         self.chat_db_path = self.db_dir / "ChatStorage.sqlite"
         self.contacts_db_path = self.db_dir / "ContactsV2.sqlite"
@@ -571,6 +704,30 @@ class WhatsAppRepository:
         self._lid_to_phone_jid: dict[str, str] = {}
         self._phone_jid_to_lid: dict[str, str] = {}
         self._media_item_cols: set[str] | None = None
+        self._search_index = search_index
+        self._search_index_path = search_index_path
+        self._search_index_disabled = False
+
+    def _get_search_index(self) -> Any | None:
+        """Lazy-load the FTS sidecar (optional dependency path kept out of unit tests by default)."""
+        if self._search_index_disabled:
+            return None
+        if self._search_index is not None:
+            return self._search_index
+        # Only auto-create when an explicit path (or env) is provided — tests stay LIKE-only unless wired.
+        path = self._search_index_path
+        if path is None:
+            path = os.environ.get("WHATSAPP_MCP_SEARCH_INDEX_DB")
+        if not path:
+            return None
+        try:
+            from whatsapp_mcp.search_index import MessageSearchIndex
+
+            self._search_index = MessageSearchIndex(path)
+            return self._search_index
+        except Exception:
+            self._search_index_disabled = True
+            return None
 
     def _media_item_columns(self, conn: sqlite3.Connection) -> set[str]:
         if self._media_item_cols is None:
@@ -921,7 +1078,7 @@ class WhatsAppRepository:
             "name": name,
             "chat_type": chat_type,
             "last_message_date": apple_ts_to_iso(row["ZLASTMESSAGEDATE"]),
-            "last_message_preview": row["ZLASTMESSAGETEXT"],
+            "last_message_preview": sanitize_whatsapp_text(row["ZLASTMESSAGETEXT"]),
             "message_count": row["ZMESSAGECOUNTER"] or 0,
             "unread_count": row["ZUNREADCOUNT"] or 0,
             "archived": bool(row["ZARCHIVED"]),
@@ -950,9 +1107,39 @@ class WhatsAppRepository:
 
         text = row["ZTEXT"]
         media_title = row["MI_TITLE"]
-        # Captions for images/videos/documents live in ZWAMEDIAITEM.ZTITLE
-        if not text and media_title and msg_type_code in (1, 2, 7, 8, 11):
+        # Captions for images/videos/GIFs/links live in ZWAMEDIAITEM.ZTITLE.
+        # For documents, ZTEXT is usually the filename and ZTITLE is the optional caption —
+        # do not overwrite the filename with the caption.
+        if (
+            not text
+            and media_title
+            and msg_type_code in (1, 2, 7, 11)
+            and not looks_like_blob(media_title)
+        ):
             text = media_title
+
+        # Protocol stubs → vocabulary words; hashes / short base64 placeholders → drop.
+        classified = classify_protocol_blob(text if isinstance(text, str) else None)
+        if classified is not None:
+            kind, emoji = classified
+            text = f"{kind} {emoji}" if kind == "reaction" and emoji else kind
+            if msg_type.startswith("type_") or msg_type in {"text", "link", "system"}:
+                msg_type = kind
+        elif looks_like_blob(text if isinstance(text, str) else None):
+            text = None
+
+        if looks_like_blob(sender_name):
+            sender_name = (
+                self.resolve_jid_name(sender_jid, fallback="Unknown")
+                if sender_jid
+                else "Unknown"
+            )
+
+        clean_media_title = (
+            None
+            if media_title is None or looks_like_blob(str(media_title))
+            else str(media_title).strip() or None
+        )
 
         item: dict[str, Any] = {
             "message_id": row["Z_PK"],
@@ -984,17 +1171,20 @@ class WhatsAppRepository:
         # Attach compact media metadata only when relevant
         media: dict[str, Any] = {}
         local_path = (row["MI_LOCALPATH"] or "").strip()
+        downloaded = False
         if local_path:
             full_media_path = self._resolve_media_path(local_path)
             if full_media_path is not None:
                 media["local_path"] = str(full_media_path)
-                media["downloaded"] = full_media_path.is_file()
-            else:
-                media["downloaded"] = False
+                downloaded = full_media_path.is_file()
+            media["downloaded"] = downloaded
+        elif msg_type_code in ATTACHMENT_MESSAGE_TYPE_CODES or row["MI_FILESIZE"]:
+            # Message references an attachment that Desktop never stored locally.
+            media["downloaded"] = False
         if self._find_thumbnail_path(row) is not None:
             media["has_thumbnail"] = True
-        if media_title and media_title != text:
-            media["title"] = media_title
+        if clean_media_title and clean_media_title != text:
+            media["title"] = clean_media_title
         if row["MI_FILESIZE"]:
             media["file_size_bytes"] = row["MI_FILESIZE"]
         if row["MI_DURATION"] and msg_type_code in (2, 3, 11):
@@ -1008,6 +1198,8 @@ class WhatsAppRepository:
                 media["vcard"] = row["MI_VCARDSTRING"][:500]
         if row["MI_URL"] and msg_type_code in (7,):
             media["url"] = row["MI_URL"]
+        if media.get("downloaded") is False and msg_type_code in ATTACHMENT_MESSAGE_TYPE_CODES:
+            media["remediation"] = MEDIA_NOT_DOWNLOADED_REMEDIATION
         if media:
             item["media"] = media
 
@@ -1314,14 +1506,97 @@ class WhatsAppRepository:
         message_type: str | None = None,
         starred_only: bool = False,
         exact_phrase: bool = False,
+        mode: str = "auto",
         limit: int = 30,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Search messages across all chats or within a specific chat."""
+        """Search messages across all chats or within a specific chat.
+
+        ``mode``:
+          - ``auto`` (default): FTS5 sidecar when available, else LIKE
+          - ``fts``: require FTS (falls back to LIKE if index unavailable)
+          - ``like``: token AND via SQL LIKE (no FTS)
+        """
         self._ensure_contact_cache()
         limit = max(1, min(limit, 100))
         offset = max(0, offset)
+        mode_norm = (mode or "auto").strip().lower()
+        if mode_norm not in {"auto", "fts", "like"}:
+            raise ValueError("Invalid mode. Use 'auto', 'fts', or 'like'.")
 
+        type_codes: tuple[int, ...] | None = None
+        if message_type:
+            mt = message_type.strip().lower()
+            if mt not in MESSAGE_TYPE_TO_CODES:
+                valid = ", ".join(sorted(MESSAGE_TYPE_TO_CODES))
+                raise ValueError(f"Invalid message_type '{message_type}'. Valid types: {valid}")
+            type_codes = MESSAGE_TYPE_TO_CODES[mt]
+
+        resolved_chat_id: int | None = None
+        after_apple = iso_to_apple_ts(after, end_of_day_if_date_only=False) if after else None
+        before_apple = iso_to_apple_ts(before, end_of_day_if_date_only=True) if before else None
+
+        used_mode = "like"
+        index_info: dict[str, Any] | None = None
+        fts_ids: list[int] | None = None
+
+        want_fts = mode_norm in {"auto", "fts"} and bool(query and query.strip()) and not sender
+        if want_fts:
+            index = self._get_search_index()
+            if index is not None:
+                try:
+                    with self._connect(self.chat_db_path) as conn:
+                        if chat_id is not None or jid:
+                            chat_row = self._resolve_chat_row(conn, chat_id=chat_id, jid=jid)
+                            resolved_chat_id = int(chat_row["Z_PK"])
+                    index_info = index.ensure_fresh(self.chat_db_path)
+                    fts_ids = index.search_ids(
+                        query.strip(),
+                        exact_phrase=exact_phrase,
+                        chat_id=resolved_chat_id,
+                        after_apple=after_apple,
+                        before_apple=before_apple,
+                        message_type_codes=type_codes,
+                        starred_only=starred_only,
+                        limit=limit + 1,
+                        offset=offset,
+                    )
+                    if fts_ids is not None:
+                        used_mode = "fts"
+                except Exception:
+                    fts_ids = None
+                    index_info = None
+
+        if used_mode == "fts" and fts_ids is not None:
+            has_more = len(fts_ids) > limit
+            id_page = fts_ids[:limit]
+            rows_by_id: dict[int, sqlite3.Row] = {}
+            if id_page:
+                with self._connect(self.chat_db_path) as conn:
+                    placeholders = ",".join("?" for _ in id_page)
+                    fetched = conn.execute(
+                        f"""
+                        {self._base_message_select(conn)}
+                        WHERE m.Z_PK IN ({placeholders})
+                        """,
+                        id_page,
+                    ).fetchall()
+                    rows_by_id = {int(r["Z_PK"]): r for r in fetched}
+            rows = [rows_by_id[i] for i in id_page if i in rows_by_id]
+            result: dict[str, Any] = {
+                "query": query,
+                "mode": used_mode,
+                "limit": limit,
+                "offset": offset,
+                "has_more": has_more,
+                "count": len(rows),
+                "messages": [self._format_message(r, include_chat=True) for r in rows],
+            }
+            if index_info and index_info.get("indexed"):
+                result["index_synced"] = index_info["indexed"]
+            return result
+
+        # LIKE path (explicit, or FTS unavailable / sender filter needs join logic)
         with self._connect(self.chat_db_path) as conn:
             where: list[str] = ["cs.ZREMOVED = 0", "cs.ZSESSIONTYPE != 3"]
             params: list[Any] = []
@@ -1342,22 +1617,17 @@ class WhatsAppRepository:
             if sender:
                 self._apply_sender_filter(sender, where, params)
 
-            if after:
+            if after_apple is not None:
                 where.append("m.ZMESSAGEDATE >= ?")
-                params.append(iso_to_apple_ts(after, end_of_day_if_date_only=False))
-            if before:
+                params.append(after_apple)
+            if before_apple is not None:
                 where.append("m.ZMESSAGEDATE <= ?")
-                params.append(iso_to_apple_ts(before, end_of_day_if_date_only=True))
+                params.append(before_apple)
 
-            if message_type:
-                mt = message_type.strip().lower()
-                if mt not in MESSAGE_TYPE_TO_CODES:
-                    valid = ", ".join(sorted(MESSAGE_TYPE_TO_CODES))
-                    raise ValueError(f"Invalid message_type '{message_type}'. Valid types: {valid}")
-                codes = MESSAGE_TYPE_TO_CODES[mt]
-                placeholders = ",".join("?" for _ in codes)
+            if type_codes is not None:
+                placeholders = ",".join("?" for _ in type_codes)
                 where.append(f"m.ZMESSAGETYPE IN ({placeholders})")
-                params.extend(codes)
+                params.extend(type_codes)
 
             if starred_only:
                 where.append("m.ZSTARRED = 1")
@@ -1378,12 +1648,53 @@ class WhatsAppRepository:
 
         return {
             "query": query,
+            "mode": "like",
             "limit": limit,
             "offset": offset,
             "has_more": has_more,
             "count": len(rows),
             "messages": [self._format_message(r, include_chat=True) for r in rows],
         }
+
+    def deep_search(
+        self,
+        *,
+        query: str,
+        chat_id: int | None = None,
+        jid: str | None = None,
+        sender: str | None = None,
+        after: str | None = None,
+        before: str | None = None,
+        message_type: str | None = None,
+        starred_only: bool = False,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Exhaustive substring search (SQL LIKE) when FTS tokenizes poorly.
+
+        Matches ``query`` as one contiguous substring in message text or media title —
+        useful for partial company names, codes, or fragments FTS may miss.
+        """
+        q = (query or "").strip()
+        if not q:
+            raise ValueError("deep_search requires a non-empty query.")
+
+        result = self.search_messages(
+            query=q,
+            chat_id=chat_id,
+            jid=jid,
+            sender=sender,
+            after=after,
+            before=before,
+            message_type=message_type,
+            starred_only=starred_only,
+            exact_phrase=True,
+            mode="like",
+            limit=limit,
+            offset=offset,
+        )
+        result["mode"] = "deep"
+        return result
 
     def get_message_context(
         self,
@@ -1770,7 +2081,8 @@ class WhatsAppRepository:
         msg_type = formatted["message_type"]
         timestamp = formatted["timestamp"]
         sender_name = formatted["sender_name"]
-        caption = row["MI_TITLE"] or formatted.get("text")
+        raw_caption = row["MI_TITLE"] or formatted.get("text")
+        caption = None if looks_like_blob(raw_caption if isinstance(raw_caption, str) else None) else raw_caption
 
         raw_local = (row["MI_LOCALPATH"] or "").strip()
         full_path = self._resolve_media_path(raw_local)
@@ -1850,15 +2162,20 @@ class WhatsAppRepository:
                     "returning the local thumbnail preview instead."
                 )
             else:
-                hint = (
-                    " A local thumbnail preview is available; call get_media with thumbnail=True to view it."
-                    if thumb_exists
-                    else " Open the message in WhatsApp Desktop to download it locally first."
-                )
                 if raw_local and full_path is None:
-                    reason = "Media path is outside the WhatsApp Message container and was rejected."
+                    reason = (
+                        "Media path is outside the WhatsApp Message container and was rejected."
+                    )
                 else:
-                    reason = f"Media file is not downloaded locally.{hint}"
+                    reason = (
+                        "Media file is not downloaded locally on this Mac. "
+                        f"{MEDIA_NOT_DOWNLOADED_REMEDIATION}"
+                    )
+                    if thumb_exists:
+                        reason += (
+                            " A local thumbnail preview is available; "
+                            "call get_media with thumbnail=True to view it."
+                        )
                 return MediaAttachment(
                     **base_kwargs,
                     status="not_downloaded",

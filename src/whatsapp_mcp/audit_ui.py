@@ -54,11 +54,20 @@ VIEWER_API_HEADERS = {
     "X-Content-Type-Options": "nosniff",
 }
 
-VIEWER_PUBLIC_PREFIXES = ("/logs", "/api/logs")
+VIEWER_PUBLIC_PREFIXES = ("/logs", "/api/logs", "/browse", "/api/browse")
 
 
 def is_viewer_path(path: str) -> bool:
-    return path == "/logs" or path.startswith("/logs/") or path == "/api/logs" or path.startswith("/api/logs/")
+    return (
+        path == "/logs"
+        or path.startswith("/logs/")
+        or path == "/api/logs"
+        or path.startswith("/api/logs/")
+        or path == "/browse"
+        or path.startswith("/browse/")
+        or path == "/api/browse"
+        or path.startswith("/api/browse/")
+    )
 
 
 def _is_direct_localhost(request: Request) -> bool:
@@ -230,10 +239,20 @@ def _render_login_html(*, error: str | None = None, status_code: int = 200) -> H
     <p>Remote access to the activity viewer requires your server passphrase or API key. Local access at <code>127.0.0.1</code> needs no login.</p>
     {err_html}
     <form method="post" action="/logs/login">
+      <input type="hidden" name="next" id="next" value="/logs" />
       <label for="password">Server passphrase / API key</label>
       <input id="password" name="password" type="password" autocomplete="current-password" autofocus required />
       <button type="submit">Open Activity Viewer</button>
     </form>
+    <script>
+      (function () {{
+        var params = new URLSearchParams(window.location.search);
+        var next = params.get("next");
+        if (next && next.charAt(0) === "/" && next.indexOf("//") === -1) {{
+          document.getElementById("next").value = next;
+        }}
+      }})();
+    </script>
   </div>
 </body>
 </html>
@@ -2307,7 +2326,10 @@ def _build_viewer_handlers(
             guard.record_failure()
             return _render_login_html(error="Incorrect passphrase or API key.", status_code=401)
 
-        resp = RedirectResponse("/logs", status_code=302, headers=VIEWER_API_HEADERS)
+        next_path = str(form.get("next", "/logs") or "/logs").strip()
+        if not next_path.startswith("/") or next_path.startswith("//") or "://" in next_path:
+            next_path = "/logs"
+        resp = RedirectResponse(next_path, status_code=302, headers=VIEWER_API_HEADERS)
         guard.issue_cookie(resp, request)
         return resp
 

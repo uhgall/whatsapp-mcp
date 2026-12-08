@@ -41,6 +41,7 @@ from whatsapp_mcp.audit import (
     serialize_and_summarize_response,
 )
 from whatsapp_mcp.audit_ui import ViewerAuthGuard, is_viewer_path, register_audit_routes
+from whatsapp_mcp.browse_ui import register_browse_routes
 from whatsapp_mcp.db import (
     DEFAULT_INLINE_MAX_DIMENSION,
     DEFAULT_MAX_MEDIA_BYTES,
@@ -50,6 +51,7 @@ from whatsapp_mcp.db import (
     is_text_mime,
     resize_image_for_preview,
 )
+from whatsapp_mcp.instructions import load_agent_instructions
 from whatsapp_mcp.media_urls import (
     MediaURLSigner,
     content_media_filename,
@@ -58,6 +60,7 @@ from whatsapp_mcp.media_urls import (
     sha256_bytes,
     sha256_file,
 )
+from whatsapp_mcp.search_index import DEFAULT_SEARCH_INDEX_PATH, MessageSearchIndex
 
 if TYPE_CHECKING:
     from whatsapp_mcp.oauth import LocalOAuthProvider
@@ -72,23 +75,6 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
     idempotentHint=True,
     openWorldHint=False,
 )
-
-SERVER_INSTRUCTIONS = """\
-Read-only access to the user's local macOS WhatsApp Desktop conversations (ChatStorage.sqlite, ContactsV2.sqlite, LID.sqlite).
-
-Recommended workflow:
-1. Use `list_chats` (optionally with `query`) or `search_contacts` to find a conversation's `chat_id` or `jid`.
-2. Use `get_messages` with `chat_id` or `jid` to read messages chronologically (supports date filters `after`/`before` and pagination).
-3. Use `search_messages` to find keywords across all conversations, then call `get_message_context` with a `message_id` to inspect the surrounding thread.
-4. Use `get_recent_activity` for a quick summary of messages across all chats in the last N hours.
-5. Use `get_media` with a `message_id` to view downloaded images, thumbnails, voice notes, text files, or documents.
-   IMPORTANT for displaying photos/media to the user:
-   - MCP ImageContent returned by `get_media` is visible to YOU (the model) for analysis, NOT automatically rendered to the user in most chat UIs (including ChatGPT and Claude.ai).
-   - Whenever the user asks to see or show a photo, embed `media_url` directly in your reply using Markdown (`![caption](media_url)`) on your FIRST turn—do NOT assume the user can see ImageContent, and do NOT call `get_media` twice for the same message.
-   - If `media_url` is not present (e.g. local stdio), reference `local_path` directly when supported, or decode & attach the image once immediately.
-
-All timestamps are ISO-8601 UTC. No messages can be sent, modified, or deleted by this server.
-"""
 
 
 class BearerAuthMiddleware:
@@ -293,9 +279,33 @@ def create_server(
     audit_log_path: str | Path | None = None,
     enable_audit_log: bool = True,
     viewer_api_key: str | None = None,
+    search_index_path: str | Path | None = None,
+    enable_search_index: bool = True,
 ) -> tuple[AuditedMCPServer, WhatsAppRepository]:
     """Create and configure the WhatsApp MCPServer and its backing read-only repository."""
-    repo = WhatsAppRepository(db_dir=db_dir)
+    search_index = None
+    if enable_search_index and os.environ.get("WHATSAPP_MCP_SEARCH_INDEX", "1").lower() not in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        resolved_search: str | Path | None = search_index_path or os.environ.get(
+            "WHATSAPP_MCP_SEARCH_INDEX_DB"
+        )
+        if resolved_search is None:
+            audit_env = os.environ.get("WHATSAPP_MCP_AUDIT_LOG_DB")
+            if audit_env:
+                resolved_search = Path(audit_env).expanduser().parent / "search_index.sqlite"
+            else:
+                resolved_search = DEFAULT_SEARCH_INDEX_PATH
+        try:
+            search_index = MessageSearchIndex(resolved_search)
+        except Exception:
+            logger.warning("Search index unavailable; falling back to LIKE search", exc_info=True)
+            search_index = None
+
+    repo = WhatsAppRepository(db_dir=db_dir, search_index=search_index)
 
     active_audit = audit_logger
     if active_audit is None and enable_audit_log:
@@ -306,7 +316,7 @@ def create_server(
         name="whatsapp-mcp",
         title="WhatsApp Conversations (macOS)",
         description="Read-only MCP server for searching and reading local macOS WhatsApp Desktop SQLite conversations.",
-        instructions=SERVER_INSTRUCTIONS,
+        instructions=load_agent_instructions(),
         version="0.1.0",
         auth_server_provider=oauth_provider,
         auth=oauth_provider.build_auth_settings() if oauth_provider else None,
@@ -589,6 +599,18 @@ def create_server(
             repo=repo,
             secret_verifier=secret_verifier,
         )
+        register_browse_routes(mcp, repo, guard=mcp._viewer_guard)
+    else:
+        # Browse UI still useful without audit log (localhost-only when no verifier).
+        browse_guard = ViewerAuthGuard(secret_verifier=None, allow_remote=False)
+        if viewer_api_key:
+            browse_guard.add_secret_verifier(
+                lambda s, key=viewer_api_key: bool(s) and hmac.compare_digest(s, key)
+            )
+        if oauth_provider is not None:
+            browse_guard.add_secret_verifier(oauth_provider.verify_password)
+        register_browse_routes(mcp, repo, guard=browse_guard)
+        mcp._viewer_guard = browse_guard
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def list_chats(
@@ -679,13 +701,17 @@ def create_server(
         message_type: str | None = None,
         starred_only: bool = False,
         exact_phrase: bool = False,
+        mode: str = "auto",
         limit: int = 30,
         offset: int = 0,
     ) -> dict[str, Any]:
         """Search WhatsApp messages (text and media captions) across all chats or within one chat.
 
+        Default ``mode=auto`` uses a local FTS5 index (ranked) when available, otherwise SQL LIKE.
+        If FTS misses a fragment or company name, call ``deep_search`` for exhaustive substring match.
+
         Args:
-            query: Search keywords (space-separated terms all match by default; set exact_phrase=True for literal substring).
+            query: Search keywords (space-separated terms all match by default; set exact_phrase=True for literal phrase).
             chat_id: Optional numeric chat_id to restrict search to one conversation.
             jid: Optional chat JID to restrict search to one conversation.
             sender: Optional filter by sender name, phone number, JID, or "me".
@@ -693,7 +719,8 @@ def create_server(
             before: Only include messages on or before this ISO-8601 date/timestamp.
             message_type: Optional type filter: "text", "image", "video", "audio", "document", "link", "location", "contact", "call", "poll", "gif", "sticker", "event", "deleted".
             starred_only: If True, return only starred messages.
-            exact_phrase: If True, match `query` as an exact substring instead of matching all space-separated words.
+            exact_phrase: If True, match `query` as one phrase instead of matching all space-separated words.
+            mode: ``auto`` (default FTS), ``fts``, or ``like``.
             limit: Maximum results to return (1-100, default 30).
             offset: Pagination offset (default 0).
         """
@@ -707,6 +734,51 @@ def create_server(
             message_type=message_type,
             starred_only=starred_only,
             exact_phrase=exact_phrase,
+            mode=mode,
+            limit=limit,
+            offset=offset,
+        )
+
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+    def deep_search(
+        query: str,
+        chat_id: int | None = None,
+        jid: str | None = None,
+        sender: str | None = None,
+        after: str | None = None,
+        before: str | None = None,
+        message_type: str | None = None,
+        starred_only: bool = False,
+        limit: int = 30,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """Exhaustive substring search when ``search_messages`` / FTS misses a fragment.
+
+        Matches the full ``query`` as one contiguous substring in message text or media titles
+        (SQL LIKE). Prefer ``search_messages`` first; use this for partial codes, company names,
+        or odd punctuation FTS may tokenize away.
+
+        Args:
+            query: Exact substring to find (required).
+            chat_id: Optional numeric chat_id to restrict search to one conversation.
+            jid: Optional chat JID to restrict search to one conversation.
+            sender: Optional filter by sender name, phone number, JID, or "me".
+            after: Only include messages on or after this ISO-8601 date/timestamp.
+            before: Only include messages on or before this ISO-8601 date/timestamp.
+            message_type: Optional type filter (same values as search_messages).
+            starred_only: If True, return only starred messages.
+            limit: Maximum results to return (1-100, default 30).
+            offset: Pagination offset (default 0).
+        """
+        return repo.deep_search(
+            query=query,
+            chat_id=chat_id,
+            jid=jid,
+            sender=sender,
+            after=after,
+            before=before,
+            message_type=message_type,
+            starred_only=starred_only,
             limit=limit,
             offset=offset,
         )

@@ -20,7 +20,16 @@ from starlette.testclient import TestClient
 
 from whatsapp_mcp.audit import AuditLogger
 from whatsapp_mcp.audit_ui import build_standalone_viewer_app
-from whatsapp_mcp.db import APPLE_EPOCH_OFFSET, WhatsAppRepository, apple_ts_to_iso, iso_to_apple_ts
+from whatsapp_mcp.db import (
+    APPLE_EPOCH_OFFSET,
+    WhatsAppRepository,
+    apple_ts_to_iso,
+    classify_protocol_blob,
+    iso_to_apple_ts,
+    looks_like_blob,
+    sanitize_whatsapp_text,
+)
+from whatsapp_mcp.instructions import load_agent_instructions
 from whatsapp_mcp.media_urls import MediaURLSigner
 from whatsapp_mcp.oauth import LocalOAuthProvider
 from whatsapp_mcp.server import build_http_app, create_server
@@ -103,7 +112,21 @@ def sample_whatsapp_dir(tmp_path: Path) -> Path:
         [
             (1, 0, 0, 4, 0, 0, 1, None, t5, "15550001111@s.whatsapp.net", "See you at 7!", "Alice"),
             (2, 0, 0, 2, 0, 0, 0, None, t4, "200022222@lid", "Check this out", "+15550002222"),
-            (3, 0, 0, 4, 0, 1, 2, 10, t5, "120363000111@g.us", "Bringing snacks", "Weekend Trip"),
+            # Group whose last preview is a base64 reaction protobuf (❤️) — must be sanitized for agents.
+            (
+                3,
+                0,
+                0,
+                4,
+                0,
+                1,
+                2,
+                10,
+                t5,
+                "120363000111@g.us",
+                "KgQIABgAOABA3/v/////////AWIkM0Y5OUQ0NzctRTA5OS00QTZFLUFFNkQtNDJBRTREOTRBMjJFahQzQkRBMzQ5MjE3NjM5MDY5NDFENHAAeggrY1liR0ZBT5gBCsABAMoBdQoUM0I3NjI5QTFFRjAxREFBOEE1RDQSTDEyMDM2MzA0MDMzOTMzNjI0MEBnLnVzX0FDQzFCMzhBOENDNjk2N0M2MkRFMkY5MEVFQ0QxNjYwXzBfMzk5NDQwMzQ3NTQ2N0BsaWQoq/qb86Q0MggKBuKdpO+4j9IBMQoXMTIwMzYzMDQwMzM5MzM2MjQwQGcudXMQARoUM0I3NTY1MjMwMkM0ODA2MEJGQ0XwAQDgBADaBSBBQ0Y4NEJGRTIwMTU1MUI1MEQ4RUNDMkFFMkI1NDQzQ+gFALgGA/gHAQ==",
+                "Weekend Trip",
+            ),
             (4, 0, 0, 1, 0, 3, 0, None, t5, "15550001111@status", "Status", "Alice"),
             (5, 1, 0, 1, 0, 0, 0, None, t1, "15550003333@s.whatsapp.net", "Long time no see", "Charlie"),
         ],
@@ -221,6 +244,105 @@ def test_timestamp_roundtrip() -> None:
     assert (end_ts - ts) == pytest.approx(86399.999999, abs=1e-4)
 
 
+def test_sanitize_protocol_blob_text() -> None:
+    reaction_b64 = (
+        "KgQIABgAOABA3/v/////////AWIkM0Y5OUQ0NzctRTA5OS00QTZFLUFFNkQtNDJBRTREOTRBMjJFahQzQkRBMzQ5MjE3"
+        "NjM5MDY5NDFENHAAeggrY1liR0ZBT5gBCsABAMoBdQoUM0I3NjI5QTFFRjAxREFBOEE1RDQSTDEyMDM2MzA0MDMzOTM"
+        "zNjI0MEBnLnVzX0FDQzFCMzhBOENDNjk2N0M2MkRFMkY5MEVFQ0QxNjYwXzBfMzk5NDQwMzQ3NTQ2N0BsaWQoq/qb86"
+        "Q0MggKBuKdpO+4j9IBMQoXMTIwMzYzMDQwMzM5MzM2MjQwQGcudXMQARoUM0I3NTY1MjMwMkM0ODA2MEJGQ0XwAQDgB"
+        "ADaBSBBQ0Y4NEJGRTIwMTU1MUI1MEQ4RUNDMkFFMkI1NDQzQ+gFALgGA/gHAQ=="
+    )
+    assert classify_protocol_blob(reaction_b64) == ("reaction", "❤️")
+    assert sanitize_whatsapp_text(reaction_b64) == "reaction ❤️"
+    # Normal human text (including URLs with '=') must pass through unchanged.
+    assert sanitize_whatsapp_text("See you at 7!") == "See you at 7!"
+    assert sanitize_whatsapp_text(
+        "https://example.com/path?a=Zi_padded_looking_but_not_a_blob"
+    ) == "https://example.com/path?a=Zi_padded_looking_but_not_a_blob"
+    assert sanitize_whatsapp_text(
+        "I also helped them rework the EWR so that names can only be anonymous or the official ones"
+    ) == "I also helped them rework the EWR so that names can only be anonymous or the official ones"
+    # Hashes / short base64 placeholders are dropped, not shown as message text.
+    assert looks_like_blob("IAA=")
+    assert looks_like_blob("a" * 64)
+    assert sanitize_whatsapp_text("IAA=") is None
+    assert sanitize_whatsapp_text("a1b2c3d4e5f6789012345678abcdef01") is None
+    assert not looks_like_blob("Accesorios")
+    assert not looks_like_blob("See you at 7!")
+
+
+def test_load_agent_instructions_from_bundled_file() -> None:
+    text = load_agent_instructions()
+    assert "read-only" in text.lower() or "Read-only" in text
+    assert "get_media" in text
+    assert "media_url" in text
+
+
+def test_backup_chat_storage_skips_shrink_and_prunes(tmp_path: Path) -> None:
+    from whatsapp_mcp.backup import backup_chat_storage
+
+    source = tmp_path / "ChatStorage.sqlite"
+    backup_dir = tmp_path / "backups"
+
+    def _write_db(path: Path, marker: str, pad_bytes: int) -> None:
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE IF NOT EXISTS t (v TEXT)")
+        conn.execute("DELETE FROM t")
+        conn.execute("INSERT INTO t VALUES (?)", (marker + ("x" * pad_bytes),))
+        conn.commit()
+        conn.close()
+
+    _write_db(source, "big-", 50_000)
+    r1 = backup_chat_storage(
+        source_db=source, backup_dir=backup_dir, keep=3, timestamp="2026-01-01T000000Z"
+    )
+    assert r1.action == "created"
+    assert r1.backup_path and Path(r1.backup_path).is_file()
+    size1 = Path(r1.backup_path).stat().st_size
+
+    # Smaller source must not replace the larger backup.
+    # Recreate the file so SQLite actually shrinks on disk (DELETE alone leaves free pages).
+    source.unlink()
+    _write_db(source, "small-", 10)
+    assert source.stat().st_size < size1
+    r2 = backup_chat_storage(
+        source_db=source, backup_dir=backup_dir, keep=3, timestamp="2026-01-02T000000Z"
+    )
+    assert r2.action == "skipped_shrink"
+    assert Path(r1.backup_path).stat().st_size == size1
+
+    # Force allows a smaller snapshot.
+    r3 = backup_chat_storage(
+        source_db=source,
+        backup_dir=backup_dir,
+        keep=3,
+        force=True,
+        timestamp="2026-01-03T000000Z",
+    )
+    assert r3.action == "created"
+
+    # Grow again and create enough backups to exercise prune-to-3.
+    source.unlink()
+    _write_db(source, "bigger-", 80_000)
+    for stamp in (
+        "2026-01-04T000000Z",
+        "2026-01-05T000000Z",
+        "2026-01-06T000000Z",
+        "2026-01-07T000000Z",
+    ):
+        r = backup_chat_storage(
+            source_db=source, backup_dir=backup_dir, keep=3, timestamp=stamp
+        )
+        assert r.action == "created"
+
+    remaining = sorted(p.name for p in backup_dir.glob("ChatStorage-*.sqlite"))
+    assert remaining == [
+        "ChatStorage-2026-01-05T000000Z.sqlite",
+        "ChatStorage-2026-01-06T000000Z.sqlite",
+        "ChatStorage-2026-01-07T000000Z.sqlite",
+    ]
+
+
 def test_list_chats_and_contact_resolution(sample_whatsapp_dir: Path) -> None:
     repo = WhatsAppRepository(sample_whatsapp_dir)
 
@@ -232,6 +354,9 @@ def test_list_chats_and_contact_resolution(sample_whatsapp_dir: Path) -> None:
     # Bob's @lid chat is resolved via LID.sqlite -> ContactsV2.sqlite!
     assert names[2] == "Bob Builder"
     assert names[3] == "Weekend Trip"
+    previews = {c["chat_id"]: c["last_message_preview"] for c in all_chats["chats"]}
+    assert previews[1] == "See you at 7!"
+    assert previews[3] == "reaction ❤️"
 
     # Search by resolved contact name finds Bob's @lid chat even though ZPARTNERNAME was phone number
     bob_search = repo.list_chats(query="Builder")
@@ -310,6 +435,7 @@ def test_search_messages_and_context(sample_whatsapp_dir: Path) -> None:
     # Status message "Secret dinner status" is NOT returned
     dinner = repo.search_messages(query="dinner")
     assert [m["message_id"] for m in dinner["messages"]] == [101]
+    assert dinner["mode"] == "like"  # no FTS wired on bare repository
 
     # Searches captions AND escapes literal % cleanly
     caption = repo.search_messages(query="100% golden")
@@ -335,6 +461,27 @@ def test_search_messages_and_context(sample_whatsapp_dir: Path) -> None:
     ctx = repo.get_message_context(message_id=302, before_count=1, after_count=2)
     assert [m["message_id"] for m in ctx["messages"]] == [301, 302, 303, 304]
     assert ctx["messages"][1]["is_target"] is True
+
+
+def test_fts_and_deep_search(sample_whatsapp_dir: Path, tmp_path: Path) -> None:
+    from whatsapp_mcp.search_index import MessageSearchIndex
+
+    index = MessageSearchIndex(tmp_path / "search_index.sqlite")
+    repo = WhatsAppRepository(sample_whatsapp_dir, search_index=index)
+
+    dinner = repo.search_messages(query="dinner")
+    assert dinner["mode"] == "fts"
+    assert [m["message_id"] for m in dinner["messages"]] == [101]
+
+    # Contiguous substring that FTS tokenizes poorly — deep_search still finds it
+    deep = repo.deep_search(query="100% golden")
+    assert deep["mode"] == "deep"
+    assert [m["message_id"] for m in deep["messages"]] == [102]
+
+    # Force LIKE path
+    like = repo.search_messages(query="cabin", mode="like")
+    assert like["mode"] == "like"
+    assert like["count"] == 1
 
 
 def test_contacts_recent_activity_and_stats(sample_whatsapp_dir: Path) -> None:
@@ -367,6 +514,7 @@ async def test_mcp_tools_and_resources(sample_whatsapp_dir: Path) -> None:
         "get_chat_info",
         "get_messages",
         "search_messages",
+        "deep_search",
         "get_message_context",
         "search_contacts",
         "get_recent_activity",
@@ -878,8 +1026,21 @@ async def test_get_media_tool_and_resource(media_whatsapp_dir: Path) -> None:
     # get_messages exposes has_thumbnail even when full media is not downloaded
     msgs = {m["message_id"]: m for m in repo.get_messages(chat_id=1)["messages"]}
     assert msgs[1007]["media"]["has_thumbnail"] is True
+    assert msgs[1007]["media"]["downloaded"] is False
+    assert "WhatsApp Desktop" in msgs[1007]["media"]["remediation"]
     assert msgs[1008]["media"]["downloaded"] is True
     assert msgs[1008]["media"]["has_thumbnail"] is True
+
+    # get_media for undownloaded file returns explicit downloaded=false + remediation
+    res_missing = await mcp.call_tool(
+        "get_media", {"message_id": 1007, "allow_thumbnail_fallback": False}
+    )
+    assert not res_missing.is_error
+    missing_meta = json.loads(res_missing.content[0].text)
+    assert missing_meta["status"] == "not_downloaded"
+    assert missing_meta["downloaded"] is False
+    assert missing_meta["full_media_downloaded"] is False
+    assert "WhatsApp Desktop" in missing_meta["remediation"]
 
     # 1. JPEG image -> metadata TextContent + ImageContent(image/jpeg)
     res_img = await mcp.call_tool("get_media", {"message_id": 1001})
@@ -1288,6 +1449,58 @@ def test_audit_viewer_remote_auth_and_oauth_agent_attribution(
         assert stats["agents"][0]["agent_name"] == "ChatGPT"
         assert stats["agents"][0]["agent_source"] == "oauth"
         assert stats["agents"][0]["meta"]["redirect_host"] == "chatgpt.com"
+
+
+def test_browse_ui_tools(sample_whatsapp_dir: Path) -> None:
+    mcp, _ = create_server(db_dir=sample_whatsapp_dir)
+    app = build_http_app(mcp, api_key=None, public_url=None)
+
+    with TestClient(app, client=("127.0.0.1", 55555)) as client:
+        page = client.get("/browse", headers={"Host": "127.0.0.1:8765"})
+        assert page.status_code == 200
+        assert "WhatsApp MCP · Browse" in page.text
+        assert "deep_search" in page.text
+
+        catalog = client.get("/api/browse/catalog", headers={"Host": "127.0.0.1:8765"}).json()
+        tool_ids = {t["id"] for t in catalog["tools"]}
+        assert "list_chats" in tool_ids
+        assert "deep_search" in tool_ids
+
+        chats = client.post(
+            "/api/browse/tool",
+            headers={
+                "Host": "127.0.0.1:8765",
+                "X-Requested-With": "whatsapp-mcp-viewer",
+                "Content-Type": "application/json",
+            },
+            json={"name": "list_chats", "arguments": {"limit": 10, "chat_type": "all"}},
+        )
+        assert chats.status_code == 200
+        body = chats.json()
+        assert body["name"] == "list_chats"
+        assert body["result"]["total"] >= 3
+
+        search = client.post(
+            "/api/browse/tool",
+            headers={
+                "Host": "127.0.0.1:8765",
+                "X-Requested-With": "whatsapp-mcp-viewer",
+                "Content-Type": "application/json",
+            },
+            json={"name": "search_messages", "arguments": {"query": "dinner"}},
+        )
+        assert search.status_code == 200
+        sbody = search.json()
+        assert sbody["result"]["count"] == 1
+        assert sbody["result"]["messages"][0]["message_id"] == 101
+
+        # Missing CSRF-ish header rejected
+        bad = client.post(
+            "/api/browse/tool",
+            headers={"Host": "127.0.0.1:8765", "Content-Type": "application/json"},
+            json={"name": "list_chats", "arguments": {}},
+        )
+        assert bad.status_code == 403
 
 
 def test_standalone_viewer_localhost_only(sample_whatsapp_dir: Path, tmp_path: Path) -> None:

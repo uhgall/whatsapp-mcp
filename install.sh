@@ -7,8 +7,10 @@ cd "$ROOT_DIR"
 LOCAL_DIR="$ROOT_DIR/local"
 ENV_FILE="$LOCAL_DIR/.env"
 LABEL="com.whatsapp-mcp.remote"
+BACKUP_LABEL="com.whatsapp-mcp.backup"
 PLIST_DIR="$HOME/Library/LaunchAgents"
 PLIST_PATH="$PLIST_DIR/${LABEL}.plist"
+BACKUP_PLIST_PATH="$PLIST_DIR/${BACKUP_LABEL}.plist"
 UID_NUM="$(id -u)"
 
 # Ensure common Homebrew & user binary dirs are in PATH
@@ -110,6 +112,19 @@ show_status() {
     warn "Service is not currently loaded in launchctl"
   fi
 
+  if [[ -f "$BACKUP_PLIST_PATH" ]]; then
+    ok "Weekly DB backup plist: $BACKUP_PLIST_PATH"
+    local bline
+    bline="$(launchctl list | awk -v l="$BACKUP_LABEL" '$3 == l {print $0}' || true)"
+    if [[ -n "$bline" ]]; then
+      ok "backup launchctl: $bline"
+    else
+      warn "Backup agent plist exists but is not loaded"
+    fi
+  else
+    warn "Weekly DB backup agent not installed"
+  fi
+
   if curl -sf --max-time 3 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
     ok "Local health:  http://127.0.0.1:${port}/health (OK)"
     ok "Activity Log:  http://127.0.0.1:${port}/logs"
@@ -130,10 +145,22 @@ show_status() {
     warn "No active ngrok tunnel detected on 127.0.0.1:4040"
   fi
 
+  local backup_dir="$LOCAL_DIR/backups/chatstorage"
+  if [[ -d "$backup_dir" ]]; then
+    echo ""
+    echo "${DIM}--- ChatStorage backups (newest first) ---${RESET}"
+    ls -lhT "$backup_dir"/ChatStorage-*.sqlite 2>/dev/null | head -n 5 || echo "  (none yet)"
+  fi
+
   if [[ -f "$LOCAL_DIR/launchd.log" ]]; then
     echo ""
     echo "${DIM}--- Last 10 lines of local/launchd.log ---${RESET}"
     tail -n 10 "$LOCAL_DIR/launchd.log" || true
+  fi
+  if [[ -f "$LOCAL_DIR/backup.log" ]]; then
+    echo ""
+    echo "${DIM}--- Last 10 lines of local/backup.log ---${RESET}"
+    tail -n 10 "$LOCAL_DIR/backup.log" || true
   fi
 }
 
@@ -151,7 +178,15 @@ if [[ "$ACTION" == "uninstall" ]]; then
   else
     warn "No plist found at $PLIST_PATH"
   fi
-  ok "Uninstalled background service. Your config & logs in $LOCAL_DIR were preserved."
+  info "Stopping and removing backup LaunchAgent (${BACKUP_LABEL})..."
+  launchctl bootout "gui/${UID_NUM}/${BACKUP_LABEL}" 2>/dev/null || true
+  if [[ -f "$BACKUP_PLIST_PATH" ]]; then
+    rm -f "$BACKUP_PLIST_PATH"
+    ok "Removed $BACKUP_PLIST_PATH"
+  else
+    warn "No backup plist found at $BACKUP_PLIST_PATH"
+  fi
+  ok "Uninstalled background services. Your config, logs & backups in $LOCAL_DIR were preserved."
   exit 0
 fi
 
@@ -444,6 +479,67 @@ EOF
     else
       warn "Tunnel URL detected (${LIVE_PUBLIC_URL}) but public /health check failed."
     fi
+  fi
+
+  # Weekly ChatStorage backup (Sunday 03:15 local): only if DB did not shrink; keep last 3.
+  mkdir -p "$LOCAL_DIR/backups/chatstorage"
+  chmod 700 "$LOCAL_DIR/backups" "$LOCAL_DIR/backups/chatstorage" 2>/dev/null || true
+  UV_BIN="$(command -v uv)"
+  cat > "$BACKUP_PLIST_PATH" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${BACKUP_LABEL}</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>${UV_BIN}</string>
+    <string>--directory</string>
+    <string>${ROOT_DIR}</string>
+    <string>run</string>
+    <string>whatsapp-mcp</string>
+    <string>--backup-chat-db</string>
+  </array>
+
+  <key>WorkingDirectory</key>
+  <string>${ROOT_DIR}</string>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${HOME}</string>
+    <key>PATH</key>
+    <string>${SERVICE_PATH}</string>
+  </dict>
+
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Weekday</key>
+    <integer>0</integer>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>15</integer>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>${LOCAL_DIR}/backup.log</string>
+
+  <key>StandardErrorPath</key>
+  <string>${LOCAL_DIR}/backup.log</string>
+</dict>
+</plist>
+EOF
+  ok "Wrote weekly backup agent $BACKUP_PLIST_PATH (Sun 03:15, keep 3, skip if shrunk)"
+  launchctl bootout "gui/${UID_NUM}/${BACKUP_LABEL}" 2>/dev/null || true
+  launchctl bootstrap "gui/${UID_NUM}" "$BACKUP_PLIST_PATH"
+  # Take an initial backup now so the first week isn't empty.
+  if "${UV_BIN}" --directory "$ROOT_DIR" run whatsapp-mcp --backup-chat-db >>"$LOCAL_DIR/backup.log" 2>&1; then
+    ok "Initial ChatStorage backup completed (see local/backups/chatstorage/)"
+  else
+    warn "Initial ChatStorage backup failed (needs Full Disk Access). Check local/backup.log"
   fi
 else
   warn "Skipped LaunchAgent install. Start manually anytime with: ./start-remote.sh"

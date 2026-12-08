@@ -145,6 +145,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Rotate the media signing key, immediately invalidating all previously minted /media/ URLs.",
     )
+    parser.add_argument(
+        "--backup-chat-db",
+        action="store_true",
+        help="Snapshot ChatStorage.sqlite into local/backups/chatstorage (skip if shrunk; keep last 3) and exit.",
+    )
+    parser.add_argument(
+        "--backup-force",
+        action="store_true",
+        help="With --backup-chat-db, backup even if the source is smaller than the latest backup.",
+    )
     return parser.parse_args(argv)
 
 
@@ -154,6 +164,21 @@ def main(argv: list[str] | None = None) -> None:
         load_dotenv("local/.env", override=False)
     load_dotenv(override=False)
     args = parse_args(argv)
+
+    if args.backup_chat_db:
+        from whatsapp_mcp.backup import backup_chat_storage, default_backup_dir
+        from whatsapp_mcp.db import resolve_db_dir
+
+        source = resolve_db_dir(args.db_dir) / "ChatStorage.sqlite"
+        result = backup_chat_storage(
+            source_db=source,
+            backup_dir=default_backup_dir(),
+            force=args.backup_force,
+        )
+        print(result.message, file=sys.stderr)
+        if result.backup_path:
+            print(result.backup_path)
+        raise SystemExit(0 if result.action in {"created", "skipped_shrink"} else 1)
 
     if args.view_logs:
         audit_logger = AuditLogger(db_path=args.audit_log_db)
@@ -262,9 +287,9 @@ def main(argv: list[str] | None = None) -> None:
         auth_desc = "DISABLED (local only)"
         public_endpoint = f"http://{args.host}:{args.port}{endpoint}"
 
-    log_lines = ""
+    log_lines = f"\nBrowse UI: http://127.0.0.1:{args.port}/browse"
     if mcp.audit_logger is not None:
-        log_lines += f"\nLogs UI:  http://127.0.0.1:{args.port}/logs (DB: {mcp.audit_logger.db_path})"
+        log_lines += f"\nLogs UI:   http://127.0.0.1:{args.port}/logs (DB: {mcp.audit_logger.db_path})"
     if media_signer is not None:
         ttl_desc = f"TTL={media_signer.ttl_seconds}s" if media_signer.ttl_seconds > 0 else "permanent (HMAC-signed)"
         log_lines += f"\nMedia:    {media_signer.public_url}/media/... ({ttl_desc}, key={media_signer.key_path})"
