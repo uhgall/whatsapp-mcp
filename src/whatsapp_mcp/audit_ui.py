@@ -361,7 +361,7 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
       display: inline-flex; align-items: center; gap: 6px;
       padding: 7px 12px; border-radius: 10px; font-size: 12px; font-weight: 600;
       border: 1px solid var(--border); background: var(--bg-elev); color: var(--text);
-      cursor: pointer; transition: all 0.15s ease;
+      cursor: pointer; transition: all 0.15s ease; text-decoration: none;
     }}
     .btn:hover {{ border-color: var(--border-strong); background: var(--bg-hover); }}
     .btn-ghost {{ background: transparent; }}
@@ -898,6 +898,8 @@ def render_dashboard_html(*, show_logout: bool = False) -> str:
         <button id="exportBtn" class="btn" title="Download JSON log">Export</button>
         <button id="clearBtn" class="btn btn-danger" title="Clear all audit events">Clear</button>
         <button id="themeBtn" class="btn btn-ghost" title="Toggle light/dark theme">Light</button>
+        <a class="btn" href="/" title="Home">Home</a>
+        <a class="btn" href="/browse" title="Open thread browser / tool playground">Browse</a>
         {logout_btn}
       </div>
     </div>
@@ -2630,23 +2632,72 @@ def build_standalone_viewer_app(
     guard = ViewerAuthGuard(secret_verifier=None, allow_remote=False)
     h = _build_viewer_handlers(audit_logger, repo=repo, guard=guard)
 
-    async def root_redirect(_request: Request) -> RedirectResponse:
-        return RedirectResponse("/logs", status_code=302)
+    async def root_home(_request: Request) -> HTMLResponse:
+        from whatsapp_mcp.home_ui import render_home_html
 
-    return Starlette(
-        routes=[
-            Route("/", root_redirect, methods=["GET"]),
-            Route("/logs", h["logs_page"], methods=["GET"]),
-            Route("/api/logs", h["api_logs"], methods=["GET"]),
-            Route("/api/logs/stats", h["api_stats"], methods=["GET"]),
-            Route("/api/logs/media-gallery", h["api_media_gallery"], methods=["GET"]),
-            Route("/api/logs/media/revoked", h["api_media_revoked"], methods=["GET"]),
-            Route("/api/logs/media/delete", h["api_media_delete"], methods=["POST"]),
-            Route("/api/logs/media/unrevoke", h["api_media_unrevoke"], methods=["POST"]),
-            Route("/api/logs/media/{message_id}/delete", h["api_media_delete"], methods=["POST"]),
-            Route("/api/logs/media/{message_id}/unrevoke", h["api_media_unrevoke"], methods=["POST"]),
-            Route("/api/logs/export", h["api_export"], methods=["GET"]),
-            Route("/api/logs/clear", h["api_clear"], methods=["POST"]),
-            Route("/api/logs/media/{message_id}", h["api_media_preview"], methods=["GET"]),
-        ]
-    )
+        return HTMLResponse(render_home_html(), headers=VIEWER_HTML_HEADERS)
+
+    routes = [
+        Route("/", root_home, methods=["GET"]),
+        Route("/logs", h["logs_page"], methods=["GET"]),
+        Route("/api/logs", h["api_logs"], methods=["GET"]),
+        Route("/api/logs/stats", h["api_stats"], methods=["GET"]),
+        Route("/api/logs/media-gallery", h["api_media_gallery"], methods=["GET"]),
+        Route("/api/logs/media/revoked", h["api_media_revoked"], methods=["GET"]),
+        Route("/api/logs/media/delete", h["api_media_delete"], methods=["POST"]),
+        Route("/api/logs/media/unrevoke", h["api_media_unrevoke"], methods=["POST"]),
+        Route("/api/logs/media/{message_id}/delete", h["api_media_delete"], methods=["POST"]),
+        Route("/api/logs/media/{message_id}/unrevoke", h["api_media_unrevoke"], methods=["POST"]),
+        Route("/api/logs/export", h["api_export"], methods=["GET"]),
+        Route("/api/logs/clear", h["api_clear"], methods=["POST"]),
+        Route("/api/logs/media/{message_id}", h["api_media_preview"], methods=["GET"]),
+    ]
+
+    if repo is not None:
+        from whatsapp_mcp.browse_ui import (
+            TOOL_CATALOG,
+            _dispatch_tool,
+            render_browse_html,
+        )
+
+        async def browse_page(_request: Request) -> HTMLResponse:
+            return HTMLResponse(render_browse_html(), headers=VIEWER_HTML_HEADERS)
+
+        async def browse_catalog(_request: Request) -> JSONResponse:
+            return JSONResponse({"tools": TOOL_CATALOG}, headers=VIEWER_API_HEADERS)
+
+        async def browse_tool(request: Request) -> JSONResponse:
+            if request.headers.get("x-requested-with") != "whatsapp-mcp-viewer":
+                return JSONResponse(
+                    {"error": "Missing browser request header"},
+                    status_code=403,
+                    headers=VIEWER_API_HEADERS,
+                )
+            try:
+                body = await request.json()
+                name = str(body.get("name") or "").strip()
+                raw_args = body.get("arguments") or {}
+                if not isinstance(raw_args, dict):
+                    raise ValueError("arguments must be an object")
+                # Reuse the MCP browse coercer via a tiny local allowlist
+                allowed = {t["id"]: {f["name"] for f in t["fields"]} for t in TOOL_CATALOG}
+                if name not in allowed:
+                    raise ValueError(f"Unknown tool '{name}'")
+                args = {k: v for k, v in raw_args.items() if k in allowed[name]}
+                result = _dispatch_tool(repo, name, args)
+                return JSONResponse(
+                    {"name": name, "arguments": args, "result": result},
+                    headers=VIEWER_API_HEADERS,
+                )
+            except Exception as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400, headers=VIEWER_API_HEADERS)
+
+        routes.extend(
+            [
+                Route("/browse", browse_page, methods=["GET"]),
+                Route("/api/browse/catalog", browse_catalog, methods=["GET"]),
+                Route("/api/browse/tool", browse_tool, methods=["POST"]),
+            ]
+        )
+
+    return Starlette(routes=routes)

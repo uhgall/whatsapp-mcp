@@ -101,6 +101,13 @@ echo "  ngrok logs:   ${LOCAL_DIR}/ngrok.log"
 echo "  (Press Ctrl-C to stop both whatsapp-mcp and ngrok)"
 echo "================================================================"
 
-uv run whatsapp-mcp --transport streamable-http --host 127.0.0.1 --port "$PORT" &
+# Prefer the venv entrypoint (stable path for macOS Full Disk Access).
+# `uv run` makes TCC attribute access to `uv`, which re-prompts after upgrades.
+VENV_BIN="$ROOT_DIR/.venv/bin/whatsapp-mcp"
+if [[ -x "$VENV_BIN" ]]; then
+  "$VENV_BIN" --transport streamable-http --host 127.0.0.1 --port "$PORT" &
+else
+  uv run whatsapp-mcp --transport streamable-http --host 127.0.0.1 --port "$PORT" &
+fi
 SERVER_PID=$!
 wait "$SERVER_PID"

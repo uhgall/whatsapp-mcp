@@ -482,9 +482,14 @@ EOF
   fi
 
   # Weekly ChatStorage backup (Sunday 03:15 local): only if DB did not shrink; keep last 3.
+  # Use the venv binary (not `uv run`) so macOS Full Disk Access sticks to a stable path.
   mkdir -p "$LOCAL_DIR/backups/chatstorage"
   chmod 700 "$LOCAL_DIR/backups" "$LOCAL_DIR/backups/chatstorage" 2>/dev/null || true
-  UV_BIN="$(command -v uv)"
+  VENV_WA="$ROOT_DIR/.venv/bin/whatsapp-mcp"
+  if [[ ! -x "$VENV_WA" ]]; then
+    err "Missing $VENV_WA — run uv sync first"
+    exit 1
+  fi
   cat > "$BACKUP_PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -495,11 +500,7 @@ EOF
 
   <key>ProgramArguments</key>
   <array>
-    <string>${UV_BIN}</string>
-    <string>--directory</string>
-    <string>${ROOT_DIR}</string>
-    <string>run</string>
-    <string>whatsapp-mcp</string>
+    <string>${VENV_WA}</string>
     <string>--backup-chat-db</string>
   </array>
 
@@ -536,7 +537,7 @@ EOF
   launchctl bootout "gui/${UID_NUM}/${BACKUP_LABEL}" 2>/dev/null || true
   launchctl bootstrap "gui/${UID_NUM}" "$BACKUP_PLIST_PATH"
   # Take an initial backup now so the first week isn't empty.
-  if "${UV_BIN}" --directory "$ROOT_DIR" run whatsapp-mcp --backup-chat-db >>"$LOCAL_DIR/backup.log" 2>&1; then
+  if "$VENV_WA" --backup-chat-db >>"$LOCAL_DIR/backup.log" 2>&1; then
     ok "Initial ChatStorage backup completed (see local/backups/chatstorage/)"
   else
     warn "Initial ChatStorage backup failed (needs Full Disk Access). Check local/backup.log"

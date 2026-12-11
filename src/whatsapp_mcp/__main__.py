@@ -287,7 +287,10 @@ def main(argv: list[str] | None = None) -> None:
         auth_desc = "DISABLED (local only)"
         public_endpoint = f"http://{args.host}:{args.port}{endpoint}"
 
-    log_lines = f"\nBrowse UI: http://127.0.0.1:{args.port}/browse"
+    log_lines = (
+        f"\nHome:      http://127.0.0.1:{args.port}/"
+        f"\nBrowse UI: http://127.0.0.1:{args.port}/browse"
+    )
     if mcp.audit_logger is not None:
         log_lines += f"\nLogs UI:   http://127.0.0.1:{args.port}/logs (DB: {mcp.audit_logger.db_path})"
     if media_signer is not None:

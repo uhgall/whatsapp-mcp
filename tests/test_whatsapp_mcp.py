@@ -1456,6 +1456,11 @@ def test_browse_ui_tools(sample_whatsapp_dir: Path) -> None:
     app = build_http_app(mcp, api_key=None, public_url=None)
 
     with TestClient(app, client=("127.0.0.1", 55555)) as client:
+        home = client.get("/", headers={"Host": "127.0.0.1:8765"})
+        assert home.status_code == 200
+        assert 'href="/browse"' in home.text
+        assert 'href="/logs"' in home.text
+
         page = client.get("/browse", headers={"Host": "127.0.0.1:8765"})
         assert page.status_code == 200
         assert "WhatsApp MCP · Browse" in page.text
@@ -1501,6 +1506,23 @@ def test_browse_ui_tools(sample_whatsapp_dir: Path) -> None:
             json={"name": "list_chats", "arguments": {}},
         )
         assert bad.status_code == 403
+
+        # Media preview for an image message
+        media = client.post(
+            "/api/browse/tool",
+            headers={
+                "Host": "127.0.0.1:8765",
+                "X-Requested-With": "whatsapp-mcp-viewer",
+                "Content-Type": "application/json",
+            },
+            json={"name": "get_media", "arguments": {"message_id": 102}},
+        )
+        assert media.status_code == 200
+        mbody = media.json()["result"]
+        assert mbody["preview_url"].startswith("/api/browse/media/102")
+        preview = client.get(mbody["preview_url"], headers={"Host": "127.0.0.1:8765"})
+        assert preview.status_code == 200
+        assert preview.content == b"fake-jpeg"
 
 
 def test_standalone_viewer_localhost_only(sample_whatsapp_dir: Path, tmp_path: Path) -> None:

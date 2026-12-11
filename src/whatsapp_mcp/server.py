@@ -42,6 +42,7 @@ from whatsapp_mcp.audit import (
 )
 from whatsapp_mcp.audit_ui import ViewerAuthGuard, is_viewer_path, register_audit_routes
 from whatsapp_mcp.browse_ui import register_browse_routes
+from whatsapp_mcp.home_ui import register_home_route
 from whatsapp_mcp.db import (
     DEFAULT_INLINE_MAX_DIMENSION,
     DEFAULT_MAX_MEDIA_BYTES,
@@ -80,7 +81,7 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
 class BearerAuthMiddleware:
     """Pure ASGI middleware enforcing Bearer token / X-API-Key authentication for HTTP transports."""
 
-    def __init__(self, app: ASGIApp, api_key: str, *, public_paths: tuple[str, ...] = ("/health",)) -> None:
+    def __init__(self, app: ASGIApp, api_key: str, *, public_paths: tuple[str, ...] = ("/", "/health")) -> None:
         self.app = app
         self._api_key = api_key
         self._public_paths = set(public_paths)
@@ -317,7 +318,7 @@ def create_server(
         title="WhatsApp Conversations (macOS)",
         description="Read-only MCP server for searching and reading local macOS WhatsApp Desktop SQLite conversations.",
         instructions=load_agent_instructions(),
-        version="0.1.0",
+        version="0.2.0",
         auth_server_provider=oauth_provider,
         auth=oauth_provider.build_auth_settings() if oauth_provider else None,
         audit_logger=active_audit,
@@ -329,6 +330,8 @@ def create_server(
         if not repo.chat_db_path.exists():
             return JSONResponse({"status": "error", "detail": "ChatStorage.sqlite not found"}, status_code=503)
         return JSONResponse({"status": "ok"})
+
+    register_home_route(mcp)
 
     if oauth_provider is not None:
 

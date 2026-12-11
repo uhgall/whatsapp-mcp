@@ -10,10 +10,13 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from whatsapp_mcp.audit_ui import (
+    DOWNLOAD_MAX_MEDIA_BYTES,
     VIEWER_API_HEADERS,
     VIEWER_HTML_HEADERS,
     ViewerAuthGuard,
 )
+from whatsapp_mcp.db import HARD_MAX_MEDIA_BYTES
+from whatsapp_mcp.media_urls import safe_media_filename
 
 if TYPE_CHECKING:
     from mcp.server.mcpserver import MCPServer
@@ -83,8 +86,8 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     },
     {
         "id": "get_message_context",
-        "label": "Message context",
-        "blurb": "Surrounding turns around one message.",
+        "label": "Around message",
+        "blurb": "Show the few messages before and after one message_id (same chat).",
         "fields": [
             {"name": "message_id", "label": "Message ID", "type": "number", "required": True},
             {"name": "before_count", "label": "Before", "type": "number", "default": 10},
@@ -129,7 +132,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     {
         "id": "get_media",
         "label": "Media",
-        "blurb": "Fetch attachment metadata (and optional inline text extract).",
+        "blurb": "Fetch attachment by message_id (prefer expand-in-thread buttons).",
         "fields": [
             {"name": "message_id", "label": "Message ID", "type": "number", "required": True},
             {"name": "thumbnail", "label": "Thumbnail only", "type": "checkbox"},
@@ -163,7 +166,6 @@ def render_browse_html(*, show_logout: bool = False) -> str:
       --muted: #8fa0bb;
       --accent: #3dd68c;
       --accent-dim: rgba(61, 214, 140, 0.14);
-      --warn: #f0b429;
       --danger: #f07178;
       --me: #1f3d32;
       --them: #1a2436;
@@ -173,80 +175,122 @@ def render_browse_html(*, show_logout: bool = False) -> str:
     }}
     * {{ box-sizing: border-box; }}
     body {{
-      margin: 0; min-height: 100vh; background: radial-gradient(1200px 600px at 10% -10%, #163024 0%, transparent 55%),
-        radial-gradient(900px 500px at 100% 0%, #1a2540 0%, transparent 50%), var(--bg);
-      color: var(--text); font-family: var(--font);
+      margin: 0; min-height: 100vh; color: var(--text); font-family: var(--font);
+      background:
+        radial-gradient(1100px 520px at 8% -12%, #163024 0%, transparent 55%),
+        radial-gradient(800px 420px at 100% 0%, #1a2540 0%, transparent 50%),
+        var(--bg);
     }}
     header {{
       display: flex; align-items: center; justify-content: space-between; gap: 12px;
-      padding: 14px 18px; border-bottom: 1px solid var(--line); background: rgba(12,18,32,0.85);
-      backdrop-filter: blur(10px); position: sticky; top: 0; z-index: 5;
+      padding: 12px 16px; border-bottom: 1px solid var(--line);
+      background: rgba(12,18,32,0.9); backdrop-filter: blur(10px);
+      position: sticky; top: 0; z-index: 5;
     }}
-    header h1 {{ margin: 0; font-size: 16px; font-weight: 650; letter-spacing: 0.01em; }}
+    header h1 {{ margin: 0; font-size: 15px; font-weight: 650; }}
     header .sub {{ color: var(--muted); font-size: 12px; }}
     header nav {{ display: flex; gap: 8px; align-items: center; }}
-    a.pill, button.pill, button.ghost, button.run {{
+    a.pill, button.ghost, button.run, button.soft {{
       border: 1px solid var(--line); background: var(--panel); color: var(--text);
-      border-radius: 999px; padding: 7px 12px; font-size: 12px; text-decoration: none; cursor: pointer;
+      border-radius: 999px; padding: 6px 11px; font-size: 12px; text-decoration: none; cursor: pointer;
     }}
-    a.pill:hover, button.pill:hover, button.ghost:hover {{ border-color: #3a4d6e; }}
+    a.pill:hover, button.ghost:hover, button.soft:hover {{ border-color: #3a4d6e; }}
     button.run {{
       background: var(--accent); color: #062816; border-color: transparent; font-weight: 700;
-      border-radius: 10px; padding: 9px 14px;
+      border-radius: 10px; padding: 8px 12px;
     }}
     .layout {{
-      display: grid; grid-template-columns: 240px minmax(280px, 380px) 1fr;
-      gap: 0; min-height: calc(100vh - 58px);
+      display: grid; grid-template-columns: 300px 1fr;
+      min-height: calc(100vh - 54px);
     }}
-    @media (max-width: 980px) {{
+    @media (max-width: 860px) {{
       .layout {{ grid-template-columns: 1fr; }}
-      .tools, .work {{ border-right: none !important; max-height: none; }}
+      .side {{ border-right: none; border-bottom: 1px solid var(--line); max-height: 42vh; }}
     }}
-    .tools, .work, .out {{
-      border-right: 1px solid var(--line); padding: 14px; overflow: auto;
+    .side {{
+      border-right: 1px solid var(--line); padding: 12px; overflow: auto;
+      display: flex; flex-direction: column; gap: 12px;
     }}
-    .out {{ border-right: none; }}
-    .tools h2, .work h2, .out h2 {{
-      margin: 0 0 10px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted);
+    .main {{
+      padding: 0; overflow: auto; display: flex; flex-direction: column; min-width: 0;
+    }}
+    .side h2, .thread-bar .label {{
+      margin: 0 0 8px; font-size: 11px; text-transform: uppercase;
+      letter-spacing: 0.08em; color: var(--muted);
     }}
     .tool {{
       width: 100%; text-align: left; border: 1px solid transparent; background: transparent;
-      color: var(--text); border-radius: 10px; padding: 10px 10px; cursor: pointer; margin-bottom: 4px;
+      color: var(--text); border-radius: 10px; padding: 8px 9px; cursor: pointer; margin-bottom: 2px;
     }}
     .tool:hover {{ background: var(--panel); }}
     .tool.active {{ background: var(--accent-dim); border-color: rgba(61,214,140,0.35); }}
     .tool .name {{ font-size: 13px; font-weight: 600; display: block; }}
     .tool .blurb {{ font-size: 11px; color: var(--muted); margin-top: 2px; display: block; }}
     .card {{
-      background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px;
+      background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px;
     }}
-    label {{ display: block; font-size: 11px; color: var(--muted); margin: 10px 0 4px; }}
+    label {{ display: block; font-size: 11px; color: var(--muted); margin: 8px 0 4px; }}
     input[type=text], input[type=number], select {{
       width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line);
-      border-radius: 8px; padding: 8px 10px; font-size: 13px;
+      border-radius: 8px; padding: 7px 9px; font-size: 13px;
     }}
-    .row {{ display: flex; gap: 8px; align-items: center; margin-top: 8px; }}
+    .row {{ display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }}
     .row label.chk {{ display: flex; gap: 8px; align-items: center; margin: 0; color: var(--text); font-size: 12px; }}
-    .meta {{
-      display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; font-size: 12px; color: var(--muted);
-    }}
     .chip {{
-      background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 3px 9px;
-      font-family: var(--mono); font-size: 11px;
+      background: var(--panel-2); border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px;
+      font-family: var(--mono); font-size: 11px; color: var(--muted);
     }}
     .chip.ok {{ color: var(--accent); border-color: rgba(61,214,140,0.35); }}
     .chip.err {{ color: var(--danger); }}
+    .thread-bar {{
+      position: sticky; top: 0; z-index: 2;
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 12px 16px; border-bottom: 1px solid var(--line);
+      background: rgba(12,18,32,0.92); backdrop-filter: blur(8px);
+    }}
+    .thread-bar .title {{ font-size: 14px; font-weight: 650; }}
+    .thread-bar .meta {{ display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }}
+    .feed {{ padding: 14px 16px 28px; }}
     .msg {{
       border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; margin: 0 0 8px;
-      background: var(--them); max-width: 920px;
+      background: var(--them); max-width: 820px;
     }}
-    .msg.me {{ background: var(--me); margin-left: 24px; }}
-    .msg .who {{ font-size: 11px; color: var(--muted); margin-bottom: 4px; display: flex; justify-content: space-between; gap: 8px; }}
+    .msg.me {{ background: var(--me); margin-left: 28px; }}
+    .msg.target {{ border-color: rgba(61,214,140,0.55); box-shadow: inset 3px 0 0 var(--accent); }}
+    .msg .who {{
+      font-size: 11px; color: var(--muted); margin-bottom: 4px;
+      display: flex; justify-content: space-between; gap: 8px;
+    }}
     .msg .body {{ font-size: 14px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }}
     .msg .actions {{ margin-top: 8px; display: flex; gap: 6px; flex-wrap: wrap; }}
     .msg .actions button {{
       font-size: 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel);
       color: var(--text); padding: 4px 9px; cursor: pointer;
+    }}
+    .msg .actions button:hover, .msg .actions button.open {{ border-color: rgba(61,214,140,0.45); color: var(--accent); }}
+    .msg .media-slot {{
+      margin-top: 10px; display: none;
+    }}
+    .msg .media-slot.open {{ display: block; }}
+    .media-card {{
+      border: 1px solid var(--line); border-radius: 10px; padding: 10px; background: #0d1524;
+    }}
+    .media-card .meta-line {{ font-size: 11px; color: var(--muted); margin-bottom: 8px; }}
+    .media-card img {{ display: block; max-width: 100%; max-height: 420px; border-radius: 8px; background: #070b14; }}
+    .media-card audio, .media-card video {{ width: 100%; margin-top: 4px; }}
+    .media-card .file-actions {{ display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }}
+    .media-card .file-actions a {{
+      font-size: 11px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel);
+      color: var(--text); padding: 4px 10px; text-decoration: none;
+    }}
+    .media-card pre.extract {{
+      margin-top: 8px; max-height: 180px; overflow: auto; font-size: 11px;
+      background: #070b14; border-radius: 8px; padding: 8px; white-space: pre-wrap;
+    }}
+    .type-pill {{
+      display: inline-block; font-size: 10px; font-weight: 650; letter-spacing: 0.04em;
+      text-transform: uppercase; color: var(--accent); background: var(--accent-dim);
+      border: 1px solid rgba(61,214,140,0.3); border-radius: 999px; padding: 1px 7px; margin-right: 6px;
     }}
     .chat {{
       width: 100%; text-align: left; border: 1px solid var(--line); background: var(--panel-2);
@@ -254,17 +298,24 @@ def render_browse_html(*, show_logout: bool = False) -> str:
     }}
     .chat:hover {{ border-color: #3a4d6e; }}
     .chat .title {{ font-weight: 600; font-size: 13px; }}
-    .chat .preview {{ color: var(--muted); font-size: 12px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-    pre.raw {{
-      background: #070b14; border: 1px solid var(--line); border-radius: 10px; padding: 12px;
-      overflow: auto; max-height: 40vh; font-family: var(--mono); font-size: 11px; color: #c6d4ea;
+    .chat .preview {{
+      color: var(--muted); font-size: 12px; margin-top: 3px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     }}
-    .empty {{ color: var(--muted); font-size: 13px; padding: 18px 4px; }}
-    details {{ margin-top: 12px; }}
-    summary {{ cursor: pointer; color: var(--muted); font-size: 12px; }}
+    .ctx-banner, .empty {{
+      font-size: 12px; color: var(--muted); margin: 0 0 10px; padding: 8px 10px;
+      border: 1px solid var(--line); border-radius: 10px; background: var(--panel-2);
+    }}
+    .empty {{ border: none; background: transparent; padding: 18px 4px; }}
     .errbox {{
       background: rgba(240,113,120,0.1); border: 1px solid rgba(240,113,120,0.35);
       color: #ffb4b8; padding: 10px 12px; border-radius: 10px; font-size: 13px; margin-bottom: 10px;
+    }}
+    details.rawbox {{ margin: 0 16px 16px; }}
+    details.rawbox summary {{ cursor: pointer; color: var(--muted); font-size: 11px; }}
+    pre.raw {{
+      background: #070b14; border: 1px solid var(--line); border-radius: 10px; padding: 10px;
+      overflow: auto; max-height: 28vh; font-family: var(--mono); font-size: 11px; color: #c6d4ea;
     }}
   </style>
 </head>
@@ -272,27 +323,35 @@ def render_browse_html(*, show_logout: bool = False) -> str:
   <header>
     <div>
       <h1>WhatsApp MCP · Browse</h1>
-      <div class="sub">Same read-only tools agents use — clickable, for humans</div>
+      <div class="sub">Read chats the same way agents do — without losing your place</div>
     </div>
     <nav>
+      <a class="pill" href="/">Home</a>
       <a class="pill" href="/logs">Activity log</a>
       {logout_btn}
     </nav>
   </header>
   <div class="layout">
-    <aside class="tools">
-      <h2>Tools</h2>
-      <div id="toolList"></div>
+    <aside class="side">
+      <div>
+        <h2>Tools</h2>
+        <div id="toolList"></div>
+      </div>
+      <div>
+        <h2 id="formTitle">Chats</h2>
+        <div class="card" id="formCard"></div>
+      </div>
     </aside>
-    <section class="work">
-      <h2 id="formTitle">Chats</h2>
-      <div class="card" id="formCard"></div>
-    </section>
-    <section class="out">
-      <h2>Result</h2>
-      <div id="resultMeta" class="meta"></div>
-      <div id="resultView"><div class="empty">Pick a tool and run it.</div></div>
-      <details>
+    <section class="main">
+      <div class="thread-bar" id="threadBar">
+        <div>
+          <div class="label">Result</div>
+          <div class="title" id="threadTitle">Pick a chat or run a tool</div>
+        </div>
+        <div class="meta" id="resultMeta"></div>
+      </div>
+      <div class="feed" id="resultView"><div class="empty">Chats load on the left — click one to read the thread here.</div></div>
+      <details class="rawbox">
         <summary>Raw JSON</summary>
         <pre class="raw" id="rawJson">{{}}</pre>
       </details>
@@ -302,6 +361,8 @@ def render_browse_html(*, show_logout: bool = False) -> str:
     const CATALOG = {catalog_json};
     let active = CATALOG[0].id;
     let lastPayload = null;
+    let reqSeq = 0;
+    let threadState = null; // {{ chat_id, chat_name, limit, offset, has_more }}
 
     function el(tag, attrs = {{}}, kids = []) {{
       const n = document.createElement(tag);
@@ -309,13 +370,26 @@ def render_browse_html(*, show_logout: bool = False) -> str:
         if (k === "className") n.className = v;
         else if (k === "text") n.textContent = v;
         else if (k.startsWith("on") && typeof v === "function") n.addEventListener(k.slice(2).toLowerCase(), v);
-        else n.setAttribute(k, v);
+        else if (v != null) n.setAttribute(k, v);
       }});
       (Array.isArray(kids) ? kids : [kids]).forEach(c => {{
         if (c == null) return;
         n.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
       }});
       return n;
+    }}
+
+    function fmtTime(iso) {{
+      if (!iso) return "";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso;
+      return d.toLocaleString(undefined, {{
+        month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"
+      }});
+    }}
+
+    function setTitle(text) {{
+      document.getElementById("threadTitle").textContent = text;
     }}
 
     function renderToolList() {{
@@ -325,7 +399,11 @@ def render_browse_html(*, show_logout: bool = False) -> str:
         root.appendChild(el("button", {{
           className: "tool" + (t.id === active ? " active" : ""),
           type: "button",
-          onClick: () => {{ active = t.id; renderToolList(); renderForm(); }}
+          onClick: () => {{
+            active = t.id;
+            renderToolList();
+            renderForm();
+          }}
         }}, [
           el("span", {{ className: "name", text: t.label }}),
           el("span", {{ className: "blurb", text: t.blurb }}),
@@ -333,7 +411,7 @@ def render_browse_html(*, show_logout: bool = False) -> str:
       }});
     }}
 
-    function renderForm() {{
+    function renderForm(presets = {{}}) {{
       const tool = CATALOG.find(t => t.id === active);
       document.getElementById("formTitle").textContent = tool.label;
       const card = document.getElementById("formCard");
@@ -342,20 +420,22 @@ def render_browse_html(*, show_logout: bool = False) -> str:
       const form = el("form", {{ id: "toolForm" }});
       tool.fields.forEach(f => {{
         if (f.type === "checkbox") {{
+          const checked = presets[f.name] != null ? !!presets[f.name] : !!f.default;
           form.appendChild(el("div", {{ className: "row" }}, [
             el("label", {{ className: "chk" }}, [
-              el("input", {{ type: "checkbox", name: f.name, ...(f.default ? {{ checked: "checked" }} : {{}}) }}),
+              el("input", {{ type: "checkbox", name: f.name, ...(checked ? {{ checked: "checked" }} : {{}}) }}),
               f.label
             ])
           ]));
           return;
         }}
         form.appendChild(el("label", {{ text: f.label + (f.required ? " *" : "") }}));
+        const presetVal = presets[f.name] != null ? presets[f.name] : f.default;
         if (f.type === "select") {{
           const s = el("select", {{ name: f.name }});
           (f.options || []).forEach(o => {{
             const opt = el("option", {{ value: o, text: o }});
-            if (o === f.default) opt.selected = true;
+            if (o === presetVal) opt.selected = true;
             s.appendChild(opt);
           }});
           form.appendChild(s);
@@ -363,13 +443,13 @@ def render_browse_html(*, show_logout: bool = False) -> str:
           form.appendChild(el("input", {{
             type: f.type || "text",
             name: f.name,
-            value: f.default != null ? String(f.default) : "",
+            value: presetVal != null ? String(presetVal) : "",
             ...(f.required ? {{ required: "required" }} : {{}})
           }}));
         }}
       }});
-      form.appendChild(el("div", {{ className: "row", style: "margin-top:14px" }}, [
-        el("button", {{ className: "run", type: "submit", text: "Run " + tool.label }})
+      form.appendChild(el("div", {{ className: "row", style: "margin-top:12px" }}, [
+        el("button", {{ className: "run", type: "submit", text: "Run" }})
       ]));
       form.addEventListener("submit", async (e) => {{
         e.preventDefault();
@@ -386,35 +466,47 @@ def render_browse_html(*, show_logout: bool = False) -> str:
           if (f.type === "number") {{
             const n = Number(v);
             if (!Number.isNaN(n)) args[f.name] = n;
-          }} else {{
-            args[f.name] = v;
-          }}
+          }} else args[f.name] = v;
         }});
         await runTool(tool.id, args);
       }});
       card.appendChild(form);
-      if (tool.id === "list_chats") {{
-        // Auto-load chats for a friendly landing experience.
+      if (tool.id === "list_chats" && !presets._skip_autoload) {{
         setTimeout(() => runTool("list_chats", {{ limit: 40, chat_type: "all" }}), 0);
       }}
     }}
 
+    function selectTool(id, presets = {{}}, {{ autoload = false }} = {{}}) {{
+      active = id;
+      renderToolList();
+      const p = Object.assign({{}}, presets);
+      if (!autoload) p._skip_autoload = true;
+      renderForm(p);
+    }}
+
+    async function apiTool(name, args) {{
+      const res = await fetch("/api/browse/tool", {{
+        method: "POST",
+        headers: {{
+          "Content-Type": "application/json",
+          "X-Requested-With": "whatsapp-mcp-viewer"
+        }},
+        body: JSON.stringify({{ name, arguments: args }})
+      }});
+      const data = await res.json();
+      return {{ res, data }};
+    }}
+
     async function runTool(name, args) {{
+      const seq = ++reqSeq;
       const meta = document.getElementById("resultMeta");
       const view = document.getElementById("resultView");
       meta.innerHTML = "";
       meta.appendChild(el("span", {{ className: "chip", text: name }}));
-      view.innerHTML = '<div class="empty">Running…</div>';
+      view.innerHTML = '<div class="empty">Loading…</div>';
       try {{
-        const res = await fetch("/api/browse/tool", {{
-          method: "POST",
-          headers: {{
-            "Content-Type": "application/json",
-            "X-Requested-With": "whatsapp-mcp-viewer"
-          }},
-          body: JSON.stringify({{ name, arguments: args }})
-        }});
-        const data = await res.json();
+        const {{ res, data }} = await apiTool(name, args);
+        if (seq !== reqSeq) return;
         lastPayload = data;
         document.getElementById("rawJson").textContent = JSON.stringify(data, null, 2);
         meta.innerHTML = "";
@@ -423,6 +515,7 @@ def render_browse_html(*, show_logout: bool = False) -> str:
           meta.appendChild(el("span", {{ className: "chip err", text: "error" }}));
           view.innerHTML = "";
           view.appendChild(el("div", {{ className: "errbox", text: data.error || data.detail || res.statusText }}));
+          setTitle("Error");
           return;
         }}
         meta.appendChild(el("span", {{ className: "chip ok", text: (data.duration_ms || 0) + " ms" }}));
@@ -430,47 +523,99 @@ def render_browse_html(*, show_logout: bool = False) -> str:
           meta.appendChild(el("span", {{ className: "chip", text: "mode=" + data.result.mode }}));
         }}
         view.innerHTML = "";
-        view.appendChild(renderResult(name, data.result));
+        view.appendChild(renderResult(name, data.result, args));
       }} catch (err) {{
+        if (seq !== reqSeq) return;
         view.innerHTML = "";
         view.appendChild(el("div", {{ className: "errbox", text: String(err) }}));
       }}
     }}
 
-    function renderResult(name, result) {{
+    function renderResult(name, result, args = {{}}) {{
       const wrap = el("div");
       if (!result) {{
         wrap.appendChild(el("div", {{ className: "empty", text: "Empty result" }}));
         return wrap;
       }}
+
       if (name === "list_chats" && Array.isArray(result.chats)) {{
+        threadState = null;
+        setTitle("Chats");
         if (!result.chats.length) wrap.appendChild(el("div", {{ className: "empty", text: "No chats" }}));
         result.chats.forEach(c => {{
           wrap.appendChild(el("button", {{
             className: "chat", type: "button",
-            onClick: () => {{
-              active = "get_messages";
-              renderToolList();
-              renderForm();
-              const form = document.getElementById("toolForm");
-              if (form && form.chat_id) form.chat_id.value = c.chat_id;
-              runTool("get_messages", {{ chat_id: c.chat_id, limit: 50 }});
-            }}
+            onClick: () => openChat(c)
           }}, [
             el("div", {{ className: "title", text: (c.name || c.jid || ("Chat " + c.chat_id)) + (c.unread_count ? (" · " + c.unread_count + " unread") : "") }}),
-            el("div", {{ className: "preview", text: (c.last_message_preview || c.chat_type || "") + " · id " + c.chat_id }}),
+            el("div", {{ className: "preview", text: (c.last_message_preview || c.chat_type || "") }}),
           ]));
         }});
         return wrap;
       }}
 
       if (Array.isArray(result.messages)) {{
-        result.messages.forEach(m => wrap.appendChild(renderMessage(m)));
+        const fromSearch = name === "search_messages" || name === "deep_search";
+        const inThread = name === "get_messages" || name === "get_message_context";
+        if (name === "get_messages") {{
+          const chat = result.chat || {{}};
+          const chatName = chat.name || chat.chat_name || ("Chat " + (args.chat_id || ""));
+          threadState = {{
+            chat_id: args.chat_id || chat.chat_id,
+            chat_name: chatName,
+            limit: args.limit || 50,
+            offset: args.offset || 0,
+            has_more: !!result.has_more
+          }};
+          setTitle(chatName);
+          const bar = el("div", {{ className: "row", style: "margin-bottom:10px" }}, [
+            el("button", {{
+              className: "soft", type: "button", text: "← Chats",
+              onClick: () => {{
+                selectTool("list_chats", {{}}, {{ autoload: true }});
+              }}
+            }}),
+            threadState.has_more ? el("button", {{
+              className: "soft", type: "button", text: "Load older",
+              onClick: () => {{
+                const next = Object.assign({{}}, threadState);
+                next.offset = (threadState.offset || 0) + (threadState.limit || 50);
+                selectTool("get_messages", {{
+                  chat_id: next.chat_id,
+                  limit: next.limit,
+                  offset: next.offset
+                }});
+                runTool("get_messages", {{
+                  chat_id: next.chat_id,
+                  limit: next.limit,
+                  offset: next.offset
+                }});
+              }}
+            }}) : null
+          ]);
+          wrap.appendChild(bar);
+        }} else if (name === "get_message_context") {{
+          const chatName = (result.chat && (result.chat.chat_name || result.chat.name)) || "chat";
+          setTitle("Around message · " + chatName);
+          wrap.appendChild(el("div", {{
+            className: "ctx-banner",
+            text: "Neighbors before & after #" + (result.target_message_id || "?") + " (highlighted)."
+          }}));
+        }} else if (fromSearch) {{
+          setTitle("Search results");
+          threadState = null;
+        }}
+
+        result.messages.forEach(m => wrap.appendChild(renderMessage(m, {{
+          showAround: fromSearch,
+          inThread
+        }})));
         if (!result.messages.length) wrap.appendChild(el("div", {{ className: "empty", text: "No messages" }}));
         return wrap;
       }}
 
       if (Array.isArray(result.contacts)) {{
+        setTitle("Contacts");
         result.contacts.forEach(c => {{
           wrap.appendChild(el("div", {{ className: "msg" }}, [
             el("div", {{ className: "who", text: c.name || c.push_name || "Contact" }}),
@@ -478,7 +623,7 @@ def render_browse_html(*, show_logout: bool = False) -> str:
             c.direct_chat_id ? el("div", {{ className: "actions" }}, [
               el("button", {{
                 type: "button", text: "Open chat",
-                onClick: () => runTool("get_messages", {{ chat_id: c.direct_chat_id, limit: 50 }})
+                onClick: () => openChat({{ chat_id: c.direct_chat_id, name: c.name || c.push_name }})
               }})
             ]) : null
           ]));
@@ -486,50 +631,175 @@ def render_browse_html(*, show_logout: bool = False) -> str:
         return wrap;
       }}
 
-      if (result.media || result.status) {{
-        wrap.appendChild(el("div", {{ className: "msg" }}, [
-          el("div", {{ className: "who", text: "get_media" }}),
-          el("div", {{ className: "body", text: JSON.stringify(result, null, 2).slice(0, 4000) }})
-        ]));
+      // Standalone get_media (from tool form) — keep as full-pane preview
+      if (result.media || result.status || result.preview_url) {{
+        setTitle("Media");
+        wrap.appendChild(renderMediaResult(result));
         return wrap;
       }}
 
+      setTitle(name);
       wrap.appendChild(el("pre", {{ className: "raw", text: JSON.stringify(result, null, 2) }}));
       return wrap;
     }}
 
-    function renderMessage(m) {{
-      const text = m.text || (m.media && (m.media.title || (m.media.downloaded === false ? "[attachment not downloaded]" : "[" + (m.message_type || "media") + "]"))) || "[" + (m.message_type || "message") + "]";
+    function openChat(c) {{
+      selectTool("get_messages", {{ chat_id: c.chat_id, limit: 50 }});
+      runTool("get_messages", {{ chat_id: c.chat_id, limit: 50 }});
+    }}
+
+    function renderMediaResult(result) {{
+      const meta = result.media || {{}};
+      const mime = result.mime_type || meta.mime_type || "";
+      const status = result.status || meta.status || "";
+      const preview = result.preview_url || meta.preview_url;
+      const download = result.download_url || meta.download_url || preview;
+      const card = el("div", {{ className: "media-card" }});
+      card.appendChild(el("div", {{
+        className: "meta-line",
+        text: [
+          meta.message_type || "media",
+          status,
+          meta.filename || "",
+          meta.size_bytes != null ? (Math.round(meta.size_bytes / 1024) + " KB") : "",
+          meta.downloaded === false ? "not on this Mac" : ""
+        ].filter(Boolean).join(" · ")
+      }}));
+      if (status === "not_downloaded" || status === "no_media") {{
+        card.appendChild(el("div", {{
+          className: "body",
+          text: meta.remediation || result.note || "Not downloaded. Open the chat in WhatsApp Desktop and tap the attachment."
+        }}));
+        return card;
+      }}
+      if (preview && mime.startsWith("image/")) {{
+        card.appendChild(el("img", {{ src: preview, alt: meta.caption || meta.filename || "image" }}));
+      }} else if (preview && mime.startsWith("audio/")) {{
+        card.appendChild(el("audio", {{ src: preview, controls: "controls" }}));
+      }} else if (preview && mime.startsWith("video/")) {{
+        card.appendChild(el("video", {{ src: preview, controls: "controls" }}));
+      }} else if (preview && mime === "application/pdf") {{
+        card.appendChild(el("iframe", {{
+          src: preview, title: "PDF preview",
+          style: "width:100%;height:420px;border:0;border-radius:8px;background:#fff"
+        }}));
+      }}
+      const actions = el("div", {{ className: "file-actions" }});
+      if (download) {{
+        actions.appendChild(el("a", {{ href: download, target: "_blank", rel: "noopener", text: "Open tab" }}));
+        actions.appendChild(el("a", {{
+          href: download + (download.includes("?") ? "&" : "?") + "download=1",
+          text: "Download"
+        }}));
+      }}
+      if (meta.local_path) {{
+        actions.appendChild(el("a", {{
+          href: "#", text: "Copy path",
+          onClick: (e) => {{ e.preventDefault(); navigator.clipboard.writeText(meta.local_path); }}
+        }}));
+      }}
+      if (actions.childNodes.length) card.appendChild(actions);
+      if (result.text_content) card.appendChild(el("pre", {{ className: "extract", text: result.text_content }}));
+      if (meta.caption) card.appendChild(el("div", {{ className: "body", style: "margin-top:8px", text: meta.caption }}));
+      return card;
+    }}
+
+    function mediaButtonLabel(m, open) {{
+      if (open) return "Hide";
+      const t = (m.message_type || "").toLowerCase();
+      if (t === "image" || t === "sticker" || t === "gif") return "View image";
+      if (t === "audio") return "Play audio";
+      if (t === "video") return "Play video";
+      if (t === "document") return "Open file";
+      if (t === "link") return "Preview link";
+      return "View media";
+    }}
+
+    async function toggleInlineMedia(m, slot, btn) {{
+      const open = slot.classList.contains("open");
+      if (open) {{
+        slot.classList.remove("open");
+        slot.innerHTML = "";
+        btn.textContent = mediaButtonLabel(m, false);
+        btn.classList.remove("open");
+        return;
+      }}
+      slot.classList.add("open");
+      btn.classList.add("open");
+      btn.textContent = "Hide";
+      slot.innerHTML = "";
+      slot.appendChild(el("div", {{ className: "empty", text: "Loading attachment…" }}));
+      try {{
+        const {{ res, data }} = await apiTool("get_media", {{ message_id: m.message_id }});
+        if (!res.ok || data.error) {{
+          slot.innerHTML = "";
+          slot.appendChild(el("div", {{ className: "errbox", text: data.error || "Failed to load media" }}));
+          return;
+        }}
+        slot.innerHTML = "";
+        slot.appendChild(renderMediaResult(data.result));
+        // Keep scroll position near this message
+        btn.scrollIntoView({{ block: "nearest", behavior: "smooth" }});
+      }} catch (err) {{
+        slot.innerHTML = "";
+        slot.appendChild(el("div", {{ className: "errbox", text: String(err) }}));
+      }}
+    }}
+
+    function renderMessage(m, {{ showAround = false, inThread = false }} = {{}}) {{
+      const hasMedia = !!(m.media && (m.media.local_path || m.media.has_thumbnail || m.media.downloaded != null || m.media.url));
+      const isMediaType = ["image","video","audio","document","sticker","gif","link"].includes((m.message_type || "").toLowerCase());
+      const text = m.text
+        || (m.media && (m.media.title || (m.media.downloaded === false ? "[not downloaded]" : "[" + (m.message_type || "media") + "]")))
+        || "[" + (m.message_type || "message") + "]";
       const who = (m.from_me ? "You" : (m.sender_name || "Unknown"))
-        + (m.chat_name ? (" · " + m.chat_name) : "")
-        + (m.timestamp ? (" · " + m.timestamp) : "");
-      const node = el("div", {{ className: "msg" + (m.from_me ? " me" : "") }}, [
+        + (m.chat_name && !inThread ? (" · " + m.chat_name) : "");
+      const when = fmtTime(m.timestamp);
+
+      const slot = el("div", {{ className: "media-slot" }});
+      const actions = [];
+      if (showAround) {{
+        actions.push(el("button", {{
+          type: "button", text: "Around this",
+          title: "Load neighbors for this search hit",
+          onClick: () => runTool("get_message_context", {{
+            message_id: m.message_id, before_count: 8, after_count: 8
+          }})
+        }}));
+      }}
+      let mediaBtn = null;
+      if (hasMedia || isMediaType) {{
+        mediaBtn = el("button", {{
+          type: "button",
+          text: mediaButtonLabel(m, false),
+          title: "Expand or collapse attachment here in the thread",
+          onClick: () => toggleInlineMedia(m, slot, mediaBtn)
+        }});
+        actions.push(mediaBtn);
+      }}
+      if (m.chat_id && !inThread) {{
+        actions.push(el("button", {{
+          type: "button", text: "Open chat",
+          onClick: () => openChat({{ chat_id: m.chat_id, name: m.chat_name }})
+        }}));
+      }}
+
+      const bodyKids = [];
+      if (isMediaType) bodyKids.push(el("span", {{ className: "type-pill", text: m.message_type }}));
+      bodyKids.push(document.createTextNode(text));
+
+      const kids = [
         el("div", {{ className: "who" }}, [
           el("span", {{ text: who }}),
-          el("span", {{ text: "#" + m.message_id }})
+          el("span", {{ text: when || ("#" + m.message_id) }})
         ]),
-        el("div", {{ className: "body", text: text }}),
-        el("div", {{ className: "actions" }}, [
-          el("button", {{
-            type: "button", text: "Context",
-            onClick: () => {{
-              active = "get_message_context";
-              renderToolList();
-              renderForm();
-              runTool("get_message_context", {{ message_id: m.message_id, before_count: 8, after_count: 8 }});
-            }}
-          }}),
-          (m.media ? el("button", {{
-            type: "button", text: "Media",
-            onClick: () => runTool("get_media", {{ message_id: m.message_id }})
-          }}) : null),
-          (m.chat_id ? el("button", {{
-            type: "button", text: "Open chat",
-            onClick: () => runTool("get_messages", {{ chat_id: m.chat_id, limit: 50 }})
-          }}) : null),
-        ])
-      ]);
-      return node;
+        el("div", {{ className: "body" }}, bodyKids),
+      ];
+      if (actions.length) kids.push(el("div", {{ className: "actions" }}, actions));
+      kids.push(slot);
+      return el("div", {{
+        className: "msg" + (m.from_me ? " me" : "") + (m.is_target ? " target" : "")
+      }}, kids);
     }}
 
     renderToolList();
@@ -619,7 +889,11 @@ def register_browse_routes(
         if not ok:
             return _unauthorized(request, is_html=False)
         if request.headers.get("x-requested-with") != "whatsapp-mcp-viewer":
-            return JSONResponse({"error": "Missing browser request header"}, status_code=403, headers=VIEWER_API_HEADERS)
+            return JSONResponse(
+                {"error": "Missing browser request header"},
+                status_code=403,
+                headers=VIEWER_API_HEADERS,
+            )
 
         try:
             body = await request.json()
@@ -629,7 +903,11 @@ def register_browse_routes(
         name = str(body.get("name") or "").strip()
         raw_args = body.get("arguments") or {}
         if not isinstance(raw_args, dict):
-            return JSONResponse({"error": "arguments must be an object"}, status_code=400, headers=VIEWER_API_HEADERS)
+            return JSONResponse(
+                {"error": "arguments must be an object"},
+                status_code=400,
+                headers=VIEWER_API_HEADERS,
+            )
 
         import time
 
@@ -659,9 +937,56 @@ def register_browse_routes(
             return _unauthorized(_request, is_html=False)
         return JSONResponse({"tools": TOOL_CATALOG}, headers=VIEWER_API_HEADERS)
 
+    async def api_media(request: Request) -> Response:
+        ok, _ = guard.is_authorized(request)
+        if not ok:
+            return _unauthorized(request, is_html=False)
+        raw_id = request.path_params.get("message_id", "")
+        try:
+            mid = int(raw_id)
+        except ValueError:
+            return JSONResponse({"error": "Invalid message_id"}, status_code=400, headers=VIEWER_API_HEADERS)
+        want_thumb = request.query_params.get("thumbnail", "").lower() in {"1", "true", "yes"}
+        want_download = request.query_params.get("download", "").lower() in {"1", "true", "yes"}
+        max_sz = DOWNLOAD_MAX_MEDIA_BYTES if want_download else HARD_MAX_MEDIA_BYTES
+        try:
+            att = repo.get_media(
+                message_id=mid,
+                thumbnail=want_thumb,
+                allow_thumbnail_fallback=True,
+                max_bytes=max_sz,
+                hard_max_bytes=max_sz,
+            )
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=404, headers=VIEWER_API_HEADERS)
+        if att.status != "ok" or att.data is None:
+            return JSONResponse(
+                {"error": "Media unavailable", "status": att.status, "note": att.note},
+                status_code=404,
+                headers=VIEWER_API_HEADERS,
+            )
+        mime = att.mime_type or "application/octet-stream"
+        fname = safe_media_filename(
+            att.filename,
+            message_id=mid,
+            mime_type=mime,
+            thumbnail=att.is_thumbnail,
+        )
+        disposition = "attachment" if want_download else "inline"
+        return Response(
+            content=att.data,
+            media_type=mime,
+            headers={
+                **VIEWER_API_HEADERS,
+                "Content-Disposition": f'{disposition}; filename="{fname}"',
+                "Cache-Control": "private, max-age=60",
+            },
+        )
+
     mcp.custom_route("/browse", methods=["GET"])(browse_page)
     mcp.custom_route("/api/browse/tool", methods=["POST"])(api_tool)
     mcp.custom_route("/api/browse/catalog", methods=["GET"])(api_catalog)
+    mcp.custom_route("/api/browse/media/{message_id}", methods=["GET"])(api_media)
 
 
 def _dispatch_tool(repo: WhatsAppRepository, name: str, args: dict[str, Any]) -> Any:
@@ -687,18 +1012,29 @@ def _dispatch_tool(repo: WhatsAppRepository, name: str, args: dict[str, Any]) ->
         include_bytes = bool(args.pop("include_bytes", False))
         attachment = repo.get_media(**args)
         meta = attachment.to_metadata_dict() if hasattr(attachment, "to_metadata_dict") else {}
+        mid = int(getattr(attachment, "message_id", args.get("message_id") or 0))
+        thumb = bool(args.get("thumbnail") or getattr(attachment, "is_thumbnail", False))
+        preview_url = f"/api/browse/media/{mid}"
+        if thumb:
+            preview_url += "?thumbnail=1"
+        meta["preview_url"] = preview_url
+        meta["download_url"] = f"/api/browse/media/{mid}?download=1"
         payload: dict[str, Any] = {
             "status": getattr(attachment, "status", None),
             "media": meta,
+            "mime_type": getattr(attachment, "mime_type", None) or meta.get("mime_type"),
+            "preview_url": preview_url,
+            "download_url": meta["download_url"],
         }
         if include_bytes and getattr(attachment, "data", None) is not None:
             import base64
 
             payload["data_base64"] = base64.b64encode(attachment.data).decode("ascii")
-            payload["mime_type"] = attachment.mime_type
-        # Prefer extracted text for documents when available
         text = getattr(attachment, "text_content", None)
         if text:
             payload["text_content"] = text[:20_000]
+        note = getattr(attachment, "note", None)
+        if note:
+            payload["note"] = note
         return payload
     raise ValueError(f"Unsupported tool: {name}")
