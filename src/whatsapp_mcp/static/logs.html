@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WhatsApp MCP · Activity Log</title>
+  <link rel="stylesheet" href="/static/logs.css" />
+</head>
+<body>
+  <div class="wrap">
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-icon">W</div>
+        <div>
+          <h1>WhatsApp MCP · Activity Log</h1>
+          <div class="brand-sub">
+            <span id="dbPathLabel">Audit viewer</span>
+            <span>·</span>
+            <span id="lastUpdated">Loading…</span>
+          </div>
+        </div>
+      </div>
+      <div class="controls">
+        <div class="seg" id="rangeSeg" role="group" aria-label="Time range">
+          <button data-hours="1">1h</button>
+          <button data-hours="24" class="active">24h</button>
+          <button data-hours="168">7d</button>
+          <button data-hours="720">30d</button>
+          <button data-hours="0">All</button>
+        </div>
+        <button id="liveBtn" class="btn btn-live on" title="Toggle auto-refresh every 5s">
+          <span class="pulse-dot"></span> Live
+        </button>
+        <button id="refreshBtn" class="btn" title="Refresh now">Refresh</button>
+        <button id="exportBtn" class="btn" title="Download JSON log">Export</button>
+        <button id="clearBtn" class="btn btn-danger" title="Clear all audit events">Clear</button>
+        <button id="themeBtn" class="btn btn-ghost" title="Toggle light/dark theme">Light</button>
+        <a class="btn" href="/" title="Home">Home</a>
+        <a class="btn" href="/browse" title="Open thread browser / tool playground">Browse</a>
+        <!--LOGOUT-->
+      </div>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Total Requests</div>
+        <div class="kpi-val" id="kpiCalls">—</div>
+        <div class="kpi-sub" id="kpiCallsSub">Loading…</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Active Agents</div>
+        <div class="kpi-val" id="kpiAgents">—</div>
+        <div class="kpi-sub" id="kpiAgentsSub">Identified callers</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Items &amp; Data Returned</div>
+        <div class="kpi-val" id="kpiItems">—</div>
+        <div class="kpi-sub" id="kpiBytesSub">—</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Avg Latency &amp; Health</div>
+        <div class="kpi-val" id="kpiLatency">—</div>
+        <div class="kpi-sub" id="kpiHealthSub">—</div>
+      </div>
+    </div>
+
+    <div class="sec-head">
+      <div class="sec-title">
+        Per-Agent Breakdown
+        <span class="pill" id="agentCountPill">0 agents</span>
+      </div>
+      <button id="clearAgentFilter" class="pill pill-clear" style="display:none">
+        Showing: <span id="activeAgentLabel"></span> ×
+      </button>
+    </div>
+    <div class="agents-grid" id="agentsGrid"></div>
+
+    <div class="chart-card">
+      <div class="chart-head">
+        <div class="sec-title" style="margin:0">Activity Timeline</div>
+        <div class="chart-legend" id="chartLegend"></div>
+      </div>
+      <div class="chart-wrap" id="chartWrap">
+        <svg class="chart-svg" id="chartSvg" viewBox="0 0 960 110" preserveAspectRatio="none"></svg>
+        <div class="chart-tooltip" id="chartTooltip"></div>
+      </div>
+      <div class="chart-axis">
+        <span id="axisStart">—</span>
+        <span id="axisMid">—</span>
+        <span id="axisEnd">Now</span>
+      </div>
+    </div>
+
+    <div class="media-gallery-section" id="mediaGallerySection" style="display:none">
+      <div class="sec-head">
+        <div class="sec-title">
+          Accessed Media
+          <span class="pill" id="mediaCountPill">0 items</span>
+          <button id="revokedPillBtn" class="pill pill-clear" style="display:none;color:var(--danger);border-color:rgba(248,113,113,0.35);background:var(--danger-soft)" title="View or restore revoked media URLs"></button>
+        </div>
+        <div class="mg-controls">
+          <div class="seg" id="mediaScopeSeg" role="group" aria-label="Media gallery timeframe">
+            <button data-scope="window" class="active">Window</button>
+            <button data-scope="all">All time</button>
+          </div>
+          <button id="openAllMediaBtn" class="btn" title="Browse &amp; search all accessed media">View all media</button>
+        </div>
+      </div>
+      <div class="media-gallery" id="mediaGallery"></div>
+      <div class="mg-more-bar" id="mediaMoreBar" style="display:none">
+        <button id="mediaShowAllInlineBtn" class="btn">View all media →</button>
+      </div>
+    </div>
+
+    <div class="sec-head">
+      <div class="sec-title">
+        Request &amp; Response Feed
+        <span class="pill" id="eventsCountPill">0 events</span>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <div class="search-box">
+        <input id="searchInput" type="text" placeholder="Search queries, responses, tools, agents… (press /)" autocomplete="off" />
+        <button id="searchClear" class="search-clear" title="Clear search">×</button>
+      </div>
+      <select id="agentSelect" class="filter-sel" aria-label="Filter by agent">
+        <option value="">All Agents</option>
+      </select>
+      <select id="actionSelect" class="filter-sel" aria-label="Filter by tool">
+        <option value="">All Tools &amp; Resources</option>
+      </select>
+      <button id="mediaOnlyBtn" class="btn" title="Show only media tool calls and signed media URL fetches">Media only</button>
+      <div class="seg" id="statusSeg" role="group" aria-label="Status filter">
+        <button data-status="" class="active">All</button>
+        <button data-status="ok">OK</button>
+        <button data-status="error">Errors</button>
+      </div>
+    </div>
+
+    <div class="events-card">
+      <div class="ev-header">
+        <div></div>
+        <div>When</div>
+        <div>Agent</div>
+        <div>Action</div>
+        <div>Asked</div>
+        <div>Got Back</div>
+        <div style="text-align:right">Latency</div>
+      </div>
+      <div id="eventsList"></div>
+      <div class="pager" id="pager" style="display:none">
+        <span id="pagerInfo"></span>
+        <div style="display:flex; gap:8px">
+          <button id="prevPageBtn" class="btn">← Newer</button>
+          <button id="nextPageBtn" class="btn">Older →</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- All Media Browser Modal -->
+  <div class="modal-backdrop" id="allMediaModal" role="dialog" aria-modal="true" aria-labelledby="allMediaTitle">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h2 id="allMediaTitle">All Accessed Media <span class="pill" id="allMediaCountPill">0 items</span></h2>
+        <button class="modal-close" id="closeAllMediaBtn" title="Close (Esc)">×</button>
+      </div>
+      <div class="modal-toolbar">
+        <div class="search-box">
+          <input id="allMediaSearch" type="text" placeholder="Filter by chat, sender, caption, filename, or #message_id…" autocomplete="off" />
+          <button id="allMediaSearchClear" class="search-clear" title="Clear search">×</button>
+        </div>
+        <div class="seg" id="allMediaTypeSeg" role="group" aria-label="Media type">
+          <button data-mtype="" class="active">All</button>
+          <button data-mtype="image">Images</button>
+          <button data-mtype="audio">Audio</button>
+          <button data-mtype="video">Video</button>
+          <button data-mtype="other">Docs &amp; Other</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="media-gallery" id="allMediaGrid"></div>
+        <div class="mg-more-bar" id="allMediaLoadMoreBar" style="display:none">
+          <button id="allMediaLoadMoreBtn" class="btn">Load more…</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Revoked Media Links Modal -->
+  <div class="modal-backdrop" id="revokedModal" role="dialog" aria-modal="true" aria-labelledby="revokedModalTitle">
+    <div class="modal-box compact">
+      <div class="modal-head">
+        <h2 id="revokedModalTitle">Revoked Media Links</h2>
+        <button class="modal-close" id="closeRevokedBtn" title="Close (Esc)">×</button>
+      </div>
+      <div class="modal-body" id="revokedListBody"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite">
+    <span id="toastMsg"></span>
+    <button type="button" class="toast-undo" id="toastUndoBtn" style="display:none">Restore link</button>
+  </div>
+
+<script src="/static/logs.js"></script>
+</body>
+</html>

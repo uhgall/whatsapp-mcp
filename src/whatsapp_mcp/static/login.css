@@ -1,0 +1,19 @@
+.panel-card { max-width: 400px; width: 100%; }
+h1 { font-size: 20px; margin: 0 0 8px; }
+p { font-size: 13px; line-height: 1.5; color: var(--muted); margin: 0 0 18px; }
+label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+input[type=password] {
+  width: 100%; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--bg); color: var(--text); font-size: 14px;
+  margin-bottom: 16px; outline: none;
+}
+input[type=password]:focus { border-color: var(--accent); }
+button {
+  width: 100%; padding: 10px 14px; border-radius: 10px; border: none;
+  background: var(--accent); color: #062816; font-size: 14px; font-weight: 700; cursor: pointer;
+}
+button:hover { filter: brightness(1.1); }
+.error {
+  background: rgba(240, 113, 120, 0.1); border: 1px solid rgba(240, 113, 120, 0.35);
+  color: #ffb4b8; padding: 10px 12px; border-radius: 10px; font-size: 13px; margin-bottom: 14px;
+}

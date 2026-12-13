@@ -14,7 +14,6 @@ from dotenv import load_dotenv
 
 from whatsapp_mcp.audit import DEFAULT_AUDIT_LOG_PATH, AuditLogger
 from whatsapp_mcp.audit_ui import build_standalone_viewer_app
-from whatsapp_mcp.db import WhatsAppRepository
 from whatsapp_mcp.media_urls import DEFAULT_MEDIA_KEY_PATH, MediaURLSigner
 from whatsapp_mcp.oauth import DEFAULT_OAUTH_STATE_PATH, LocalOAuthProvider
 from whatsapp_mcp.server import build_http_app, create_server
@@ -182,7 +181,9 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.view_logs:
         audit_logger = AuditLogger(db_path=args.audit_log_db)
-        repo = WhatsAppRepository(db_dir=args.db_dir)
+        viewer_mcp, repo = create_server(db_dir=args.db_dir, audit_logger=audit_logger)
+        if repo.search_index is not None:
+            repo.search_index.start_background(repo.chat_db_path)
         viewer_port = args.port
         url = f"http://127.0.0.1:{viewer_port}/logs"
         print(
@@ -197,7 +198,7 @@ def main(argv: list[str] | None = None) -> None:
                 webbrowser.open(url)
 
             threading.Thread(target=_open_soon, daemon=True).start()
-        viewer_app = build_standalone_viewer_app(audit_logger, repo=repo)
+        viewer_app = build_standalone_viewer_app(audit_logger, repo=repo, mcp=viewer_mcp)
         uvicorn.run(viewer_app, host="127.0.0.1", port=viewer_port, log_level="warning")
         return
 
@@ -261,6 +262,9 @@ def main(argv: list[str] | None = None) -> None:
         enable_audit_log=not args.no_audit_log,
         viewer_api_key=args.api_key,
     )
+
+    if repo.search_index is not None:
+        repo.search_index.start_background(repo.chat_db_path)
 
     if args.transport == "stdio":
         mcp.run(transport="stdio")

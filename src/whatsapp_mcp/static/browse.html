@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WhatsApp MCP · Browse</title>
+  <link rel="stylesheet" href="/static/common.css" />
+  <link rel="stylesheet" href="/static/browse.css" />
+</head>
+<body>
+  <header>
+    <div>
+      <h1>WhatsApp MCP · Browse</h1>
+      <div class="sub">Read chats the same way agents do — without losing your place</div>
+    </div>
+    <nav>
+      <a class="pill" href="/">Home</a>
+      <a class="pill" href="/logs">Activity log</a>
+      <!--LOGOUT-->
+    </nav>
+  </header>
+  <div class="layout">
+    <aside class="side">
+      <div>
+        <h2>Tools</h2>
+        <div id="toolList"></div>
+      </div>
+      <div>
+        <h2 id="formTitle">Chats</h2>
+        <div class="card" id="formCard"></div>
+      </div>
+    </aside>
+    <section class="main">
+      <div class="thread-bar" id="threadBar">
+        <div>
+          <div class="label">Result</div>
+          <div class="title" id="threadTitle">Pick a chat or run a tool</div>
+        </div>
+        <div class="meta" id="resultMeta"></div>
+      </div>
+      <div class="feed" id="resultView"><div class="empty">Chats load on the left — click one to read the thread here.</div></div>
+      <details class="rawbox">
+        <summary>Raw JSON</summary>
+        <pre class="raw" id="rawJson">{}</pre>
+      </details>
+    </section>
+  </div>
+  <script src="/static/browse.js"></script>
+</body>
+</html>

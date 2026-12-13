@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.server.transport_security import TransportSecuritySettings
@@ -33,6 +32,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from whatsapp_mcp.audit import (
+    AgentIdentity,
     AuditLogger,
     ClientInfoCache,
     InitializeSnifferMiddleware,
@@ -53,22 +53,23 @@ from whatsapp_mcp.db import (
     resize_image_for_preview,
 )
 from whatsapp_mcp.instructions import load_agent_instructions
+from whatsapp_mcp.ui_assets import static_asset
 from whatsapp_mcp.media_urls import (
     MediaURLSigner,
+    attachment_content_hash,
+    attachment_response,
     content_media_filename,
     is_valid_content_hash,
     safe_media_filename,
     sha256_bytes,
     sha256_file,
 )
-from whatsapp_mcp.search_index import DEFAULT_SEARCH_INDEX_PATH, MessageSearchIndex
+from whatsapp_mcp.search_index import MessageSearchIndex, resolve_search_index_path
 
 if TYPE_CHECKING:
     from whatsapp_mcp.oauth import LocalOAuthProvider
 
 logger = logging.getLogger(__name__)
-
-HTTP_MAX_MEDIA_BYTES = 50 * 1024 * 1024  # 50 MiB for direct HTTP /media/ streaming
 
 READ_ONLY_ANNOTATIONS = ToolAnnotations(
     readOnlyHint=True,
@@ -95,7 +96,13 @@ class BearerAuthMiddleware:
         method = scope.get("method", "").upper()
         # Viewer routes (/logs, /api/logs*) enforce their own localhost/cookie/Bearer auth guard.
         # Signed media routes (/media/*) enforce their own HMAC-SHA256 signature verification.
-        if path in self._public_paths or is_viewer_path(path) or path.startswith("/media/") or method == "OPTIONS":
+        # /static/* is UI CSS/JS only (no data).
+        if (
+            path in self._public_paths
+            or is_viewer_path(path)
+            or path.startswith(("/media/", "/static/"))
+            or method == "OPTIONS"
+        ):
             await self.app(scope, receive, send)
             return
 
@@ -143,6 +150,20 @@ class AuditedMCPServer(MCPServer):
         arguments: dict[str, Any],
         context: Context[Any, Any] | None = None,
     ) -> Any:
+        return await self._call_tool_audited(name, arguments, context=context, agent=None)
+
+    async def call_tool_as(self, name: str, arguments: dict[str, Any], *, agent: AgentIdentity) -> Any:
+        """Run a tool on behalf of a non-MCP caller (e.g. the /browse UI), audited under ``agent``."""
+        return await self._call_tool_audited(name, arguments, context=None, agent=agent)
+
+    async def _call_tool_audited(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        context: Context[Any, Any] | None,
+        agent: AgentIdentity | None,
+    ) -> Any:
         if self.audit_logger is None:
             return await super().call_tool(name, arguments, context)
 
@@ -150,26 +171,26 @@ class AuditedMCPServer(MCPServer):
         try:
             result = await super().call_tool(name, arguments, context)
         except Exception as exc:
-            duration_ms = (time.perf_counter() - t0) * 1000.0
             await self._record_safe(
                 context=context,
+                agent=agent,
                 kind="tool",
                 action=name,
                 arguments=arguments,
                 result=None,
-                duration_ms=duration_ms,
+                duration_ms=(time.perf_counter() - t0) * 1000.0,
                 error=exc,
             )
             raise
 
-        duration_ms = (time.perf_counter() - t0) * 1000.0
         await self._record_safe(
             context=context,
+            agent=agent,
             kind="tool",
             action=name,
             arguments=arguments,
             result=result,
-            duration_ms=duration_ms,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
             error=None,
         )
         return result
@@ -223,16 +244,18 @@ class AuditedMCPServer(MCPServer):
         result: Any,
         duration_ms: float,
         error: Exception | None,
+        agent: AgentIdentity | None = None,
     ) -> None:
         if self.audit_logger is None:
             return
         try:
-            agent = await resolve_agent_identity(
-                context,
-                oauth_provider=self._oauth_provider,
-                client_info_cache=self.client_info_cache,
-                oauth_client_cache=self._oauth_client_cache,
-            )
+            if agent is None:
+                agent = await resolve_agent_identity(
+                    context,
+                    oauth_provider=self._oauth_provider,
+                    client_info_cache=self.client_info_cache,
+                    oauth_client_cache=self._oauth_client_cache,
+                )
             if error is not None:
                 err_msg = str(error)
                 self.audit_logger.record(
@@ -283,28 +306,18 @@ def create_server(
     search_index_path: str | Path | None = None,
     enable_search_index: bool = True,
 ) -> tuple[AuditedMCPServer, WhatsAppRepository]:
-    """Create and configure the WhatsApp MCPServer and its backing read-only repository."""
+    """Create and configure the WhatsApp MCPServer and its backing read-only repository.
+
+    The FTS index is created here but not built; call ``repo.search_index.start_background(...)``
+    from the process entry point (searches use LIKE until the first build completes).
+    """
     search_index = None
-    if enable_search_index and os.environ.get("WHATSAPP_MCP_SEARCH_INDEX", "1").lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }:
-        resolved_search: str | Path | None = search_index_path or os.environ.get(
-            "WHATSAPP_MCP_SEARCH_INDEX_DB"
-        )
-        if resolved_search is None:
-            audit_env = os.environ.get("WHATSAPP_MCP_AUDIT_LOG_DB")
-            if audit_env:
-                resolved_search = Path(audit_env).expanduser().parent / "search_index.sqlite"
-            else:
-                resolved_search = DEFAULT_SEARCH_INDEX_PATH
+    resolved_search = resolve_search_index_path(search_index_path) if enable_search_index else None
+    if resolved_search is not None:
         try:
             search_index = MessageSearchIndex(resolved_search)
         except Exception:
             logger.warning("Search index unavailable; falling back to LIKE search", exc_info=True)
-            search_index = None
 
     repo = WhatsAppRepository(db_dir=db_dir, search_index=search_index)
 
@@ -318,7 +331,7 @@ def create_server(
         title="WhatsApp Conversations (macOS)",
         description="Read-only MCP server for searching and reading local macOS WhatsApp Desktop SQLite conversations.",
         instructions=load_agent_instructions(),
-        version="0.2.0",
+        version="0.3.0",
         auth_server_provider=oauth_provider,
         auth=oauth_provider.build_auth_settings() if oauth_provider else None,
         audit_logger=active_audit,
@@ -332,6 +345,7 @@ def create_server(
         return JSONResponse({"status": "ok"})
 
     register_home_route(mcp)
+    mcp.custom_route("/static/{name}", methods=["GET"])(static_asset)
 
     if oauth_provider is not None:
 
@@ -361,7 +375,7 @@ def create_server(
                 media_meta = attachment.to_metadata_dict()
                 media_meta["content_hash"] = content_hash
                 mime = attachment.mime_type or "application/octet-stream"
-                sz = attachment.size_bytes or len(attachment.data)
+                sz = attachment.size_bytes or len(attachment.data or b"")
                 thumb_tag = " (thumbnail)" if attachment.is_thumbnail else ""
                 active_audit.record(
                     agent=agent,
@@ -374,13 +388,18 @@ def create_server(
                     },
                     response_json=json.dumps({"media_metadata": media_meta}, ensure_ascii=False, default=str),
                     response_summary=f"{mime}{thumb_tag} · {sz:,} B · {attachment.chat_name or ''}".rstrip(" ·"),
-                    response_bytes=len(attachment.data),
+                    response_bytes=sz,
                     items_returned=1,
                     duration_ms=duration_ms,
                     status="ok",
                 )
             except Exception:
                 logger.debug("Audit logging failed for media_url_fetch", exc_info=True)
+
+        def _is_initial_fetch(request: Request) -> bool:
+            # Players re-request byte ranges while seeking; audit only the first fetch.
+            rng = (request.headers.get("range") or "").replace(" ", "").lower()
+            return not rng or rng.startswith("bytes=0-")
 
         def _parse_exp_param(request: Request) -> tuple[int | None, JSONResponse | None]:
             raw_exp = request.query_params.get("exp")
@@ -394,14 +413,12 @@ def create_server(
         def _build_media_response(
             request: Request,
             *,
-            data: bytes,
-            mime: str,
+            attachment: Any,
             filename: str,
             content_hash: str,
         ) -> Response:
             etag = f'"{content_hash}"'
             headers = {
-                "Content-Disposition": f'inline; filename="{filename}"',
                 "Cache-Control": "private, no-cache",
                 "ETag": etag,
                 "Content-Security-Policy": "default-src 'none'",
@@ -411,10 +428,7 @@ def create_server(
             if_none_match = (request.headers.get("if-none-match") or "").strip()
             if if_none_match and (if_none_match == etag or if_none_match == f"W/{etag}"):
                 return Response(status_code=304, headers=headers)
-            body = b"" if request.method.upper() == "HEAD" else data
-            if request.method.upper() == "HEAD":
-                headers["Content-Length"] = str(len(data))
-            return Response(content=body, media_type=mime, headers=headers)
+            return attachment_response(attachment, filename=filename, headers=headers)
 
         async def serve_content_signed_media(request: Request) -> Response:
             t0 = time.perf_counter()
@@ -458,18 +472,17 @@ def create_server(
                         message_id=src_mid,
                         thumbnail=src_thumb,
                         allow_thumbnail_fallback=True,
-                        max_bytes=HTTP_MAX_MEDIA_BYTES,
-                        hard_max_bytes=HTTP_MAX_MEDIA_BYTES,
+                        read_data=False,
                     )
                 except ValueError:
                     continue
-                if cand.status == "ok" and cand.data is not None and sha256_bytes(cand.data) == chash:
+                if cand.status == "ok" and attachment_content_hash(cand) == chash:
                     attachment = cand
                     matched_mid = src_mid
                     matched_thumb = src_thumb
                     break
 
-            if attachment is None or attachment.data is None:
+            if attachment is None:
                 return JSONResponse({"error": "Media unavailable"}, status_code=404)
 
             mime = attachment.mime_type or "application/octet-stream"
@@ -479,14 +492,8 @@ def create_server(
                 filename=attachment.filename,
                 thumbnail=attachment.is_thumbnail,
             )
-            resp = _build_media_response(
-                request,
-                data=attachment.data,
-                mime=mime,
-                filename=fname,
-                content_hash=chash,
-            )
-            if resp.status_code == 200:
+            resp = _build_media_response(request, attachment=attachment, filename=fname, content_hash=chash)
+            if resp.status_code in (200, 206) and _is_initial_fetch(request):
                 _audit_media_fetch(
                     request,
                     t0=t0,
@@ -532,19 +539,18 @@ def create_server(
                     message_id=mid,
                     thumbnail=want_thumb,
                     allow_thumbnail_fallback=True,
-                    max_bytes=HTTP_MAX_MEDIA_BYTES,
-                    hard_max_bytes=HTTP_MAX_MEDIA_BYTES,
+                    read_data=False,
                 )
             except ValueError:
                 return JSONResponse({"error": "Not found"}, status_code=404)
 
-            if attachment.status != "ok" or attachment.data is None:
+            chash = attachment_content_hash(attachment) if attachment.status == "ok" else None
+            if chash is None:
                 return JSONResponse(
                     {"error": "Media unavailable", "status": attachment.status},
                     status_code=404,
                 )
 
-            chash = sha256_bytes(attachment.data)
             if active_audit is not None and active_audit.is_media_revoked(content_hash=chash):
                 return JSONResponse(
                     {"error": "Forbidden", "detail": "Media URL has been revoked"},
@@ -558,14 +564,8 @@ def create_server(
                 mime_type=mime,
                 thumbnail=attachment.is_thumbnail,
             )
-            resp = _build_media_response(
-                request,
-                data=attachment.data,
-                mime=mime,
-                filename=fname,
-                content_hash=chash,
-            )
-            if resp.status_code == 200:
+            resp = _build_media_response(request, attachment=attachment, filename=fname, content_hash=chash)
+            if resp.status_code in (200, 206) and _is_initial_fetch(request):
                 _audit_media_fetch(
                     request,
                     t0=t0,
@@ -705,13 +705,16 @@ def create_server(
         starred_only: bool = False,
         exact_phrase: bool = False,
         mode: str = "auto",
+        sort: str = "recent",
         limit: int = 30,
         offset: int = 0,
     ) -> dict[str, Any]:
         """Search WhatsApp messages (text and media captions) across all chats or within one chat.
 
-        Default ``mode=auto`` uses a local FTS5 index (ranked) when available, otherwise SQL LIKE.
-        If FTS misses a fragment or company name, call ``deep_search`` for exhaustive substring match.
+        Default ``mode=auto`` uses a local full-text index: each term matches whole words or word
+        prefixes ("invoic" finds "invoice"). Use ``mode="like"`` for exhaustive substring matching
+        inside words, codes or odd punctuation (slower). Results are newest first unless
+        ``sort="relevance"``.
 
         Args:
             query: Search keywords (space-separated terms all match by default; set exact_phrase=True for literal phrase).
@@ -723,7 +726,8 @@ def create_server(
             message_type: Optional type filter: "text", "image", "video", "audio", "document", "link", "location", "contact", "call", "poll", "gif", "sticker", "event", "deleted".
             starred_only: If True, return only starred messages.
             exact_phrase: If True, match `query` as one phrase instead of matching all space-separated words.
-            mode: ``auto`` (default FTS), ``fts``, or ``like``.
+            mode: "auto" (full-text index; falls back to LIKE while the index is building) or "like" (substring).
+            sort: "recent" (default, newest first) or "relevance" (BM25 ranking; full-text mode only).
             limit: Maximum results to return (1-100, default 30).
             offset: Pagination offset (default 0).
         """
@@ -738,50 +742,7 @@ def create_server(
             starred_only=starred_only,
             exact_phrase=exact_phrase,
             mode=mode,
-            limit=limit,
-            offset=offset,
-        )
-
-    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-    def deep_search(
-        query: str,
-        chat_id: int | None = None,
-        jid: str | None = None,
-        sender: str | None = None,
-        after: str | None = None,
-        before: str | None = None,
-        message_type: str | None = None,
-        starred_only: bool = False,
-        limit: int = 30,
-        offset: int = 0,
-    ) -> dict[str, Any]:
-        """Exhaustive substring search when ``search_messages`` / FTS misses a fragment.
-
-        Matches the full ``query`` as one contiguous substring in message text or media titles
-        (SQL LIKE). Prefer ``search_messages`` first; use this for partial codes, company names,
-        or odd punctuation FTS may tokenize away.
-
-        Args:
-            query: Exact substring to find (required).
-            chat_id: Optional numeric chat_id to restrict search to one conversation.
-            jid: Optional chat JID to restrict search to one conversation.
-            sender: Optional filter by sender name, phone number, JID, or "me".
-            after: Only include messages on or after this ISO-8601 date/timestamp.
-            before: Only include messages on or before this ISO-8601 date/timestamp.
-            message_type: Optional type filter (same values as search_messages).
-            starred_only: If True, return only starred messages.
-            limit: Maximum results to return (1-100, default 30).
-            offset: Pagination offset (default 0).
-        """
-        return repo.deep_search(
-            query=query,
-            chat_id=chat_id,
-            jid=jid,
-            sender=sender,
-            after=after,
-            before=before,
-            message_type=message_type,
-            starred_only=starred_only,
+            sort=sort,
             limit=limit,
             offset=offset,
         )
@@ -893,7 +854,7 @@ def create_server(
             message_id: Numeric message_id from get_messages, search_messages, get_message_context, or get_recent_activity.
             thumbnail: If True, return the local thumbnail preview instead of the full media file (useful for videos or large files).
             allow_thumbnail_fallback: If True (default) and the full file is not downloaded locally, return the local thumbnail preview if available.
-            max_bytes: Maximum file size in bytes to inline via base64 (default 5 MiB, max 20 MiB). Larger files still receive `media_url` in HTTP mode up to 50 MiB.
+            max_bytes: Maximum file size in bytes to inline via base64 (default 5 MiB, max 20 MiB). Larger files still receive a streamable `media_url` in HTTP mode.
             include_binary_base64: If True (default), include a base64 EmbeddedResource for non-image/non-audio binary files (PDF, Office docs, video, etc.). Set False to return metadata and extracted text only.
             max_dimension: Max pixel dimension for the inline ImageContent vision preview (default 1280). Set 0 or original_resolution=True to disable resizing.
             original_resolution: If True, return full untouched original bytes in ImageContent instead of a resized vision preview (useful for reading tiny text/receipts).
@@ -952,11 +913,7 @@ def create_server(
             and content_hash is not None
             and (
                 (attachment.status == "ok" and attachment.data is not None)
-                or (
-                    attachment.status == "too_large"
-                    and attachment.full_media_downloaded
-                    and (attachment.size_bytes or 0) <= HTTP_MAX_MEDIA_BYTES
-                )
+                or (attachment.status == "too_large" and attachment.full_media_downloaded)
             )
         )
         media_url: str | None = None

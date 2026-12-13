@@ -272,8 +272,22 @@ fi
 
 # 2. Sync Python virtualenv
 info "Step 2/5: Installing Python dependencies (uv sync)"
+# macOS Full Disk Access is granted to the interpreter binary. Homebrew's Python lives in a
+# versioned Cellar path that changes on every `brew upgrade`, which silently revokes access.
+# A uv-managed interpreter only changes when you upgrade it explicitly.
+export UV_PYTHON_PREFERENCE=only-managed
+VENV_PY_REAL="$(readlink -f .venv/bin/python 2>/dev/null || true)"
+case "$VENV_PY_REAL" in
+  /opt/homebrew/*|/usr/local/Cellar/*|/usr/local/opt/*)
+    warn "Existing .venv uses Homebrew Python ($VENV_PY_REAL); recreating it with a uv-managed Python."
+    warn "You will need to grant Full Disk Access to the new interpreter once (path printed below)."
+    rm -rf .venv
+    ;;
+esac
+uv -q python install "$(cat .python-version 2>/dev/null || echo 3.11)"
 uv sync --quiet
-ok "Virtual environment ready (.venv)"
+PYTHON_REAL="$(readlink -f .venv/bin/python)"
+ok "Virtual environment ready (.venv → $PYTHON_REAL)"
 
 # 3. Check WhatsApp Desktop SQLite & Full Disk Access
 info "Step 3/5: Verifying macOS WhatsApp database & Full Disk Access"
@@ -309,8 +323,10 @@ case "$DB_CHECK_OUT" in
     ;;
   DENIED:*)
     warn "Full Disk Access appears to be required to read WhatsApp's container."
-    echo "    Open System Settings -> Privacy & Security -> Full Disk Access"
-    echo "    and enable your Terminal app (and /bin/bash if prompted under launchd)."
+    echo "    Open System Settings -> Privacy & Security -> Full Disk Access, click +,"
+    echo "    press Cmd+Shift+G and add this interpreter (used by the background services):"
+    echo "      $PYTHON_REAL"
+    echo "    Also enable your Terminal app for running the server by hand."
     if [[ "$ASSUME_YES" -eq 0 ]]; then
       read -r -p "    Open Full Disk Access settings now? [Y/n]: " OPEN_FDA
       if [[ -z "${OPEN_FDA:-}" || "$OPEN_FDA" =~ ^[Yy]$ ]]; then

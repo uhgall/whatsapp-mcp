@@ -12,9 +12,9 @@ Built on the official MCP Python SDK (`mcp` v2), it supports both local **`stdio
 - **Full `@lid` & contact name resolution:** Modern WhatsApp stores many DMs and group senders as `@lid` identifiers. This server cross-links `ContactsV2.sqlite`, `LID.sqlite` (`ZWAZACCOUNT`), `ZWAPROFILEPUSHNAME`, and `ZWACHATSESSION` so group chats and DMs display real contact names and phone numbers.
 - **Rich message & media support:** Reads text messages, media captions (`ZWAMEDIAITEM.ZTITLE`), images/audio/documents/stickers via `get_media`, locations, vCards, reply references (`parent_message_id`), starred flags, and converts Apple CoreData timestamps to ISO-8601 UTC.
 - **Instant inline photos in cloud chats (content-addressed HMAC-signed URLs):** In HTTP mode, `get_media` hashes each file's bytes (SHA-256) and mints a canonical permanent HMAC-SHA256 signed URL (`/media/h/<sha256>/<sig>/wa_<hash>.<ext>`) backed by a persistent `0600` local key. The same photo appearing across multiple chats produces one identical URL; revoking it in `/logs` (or rotating the key via `--reset-media-key`) immediately returns `403` everywhere it's referenced. Large images are automatically downscaled via macOS `sips` for fast LLM vision previews while the signed URL serves the untouched full-resolution original.
-- **FTS5 search + deep substring fallback:** `search_messages` maintains a local sidecar FTS5 index (`~/.config/whatsapp-mcp/search_index.sqlite`, never writes to WhatsApp DBs). When FTS misses a fragment, `deep_search` does exhaustive SQL LIKE.
+- **Full-text search:** `search_messages` uses a local FTS5 index (`~/.config/whatsapp-mcp/search_index.sqlite`, `0600`) built and kept fresh on a background thread — new messages every 30 s, edits/deletions/starring every 30 min. Terms match whole words or word prefixes; `mode="like"` does exhaustive substring matching. The index is a plaintext copy of message text; WhatsApp's own databases are never written.
 - **Built-in Activity Log Viewer (`/logs`):** Persists every MCP tool call, resource read, and signed `/media/` fetch to a local SQLite audit log with per-agent breakdowns, latency/volume charts, a deduplicated **Accessed Media** gallery + full-screen **All Media** browser (with direct downloads and one-click revoke-everywhere delete), and inline previews (`http://127.0.0.1:8765/logs` locally without login, passphrase-protected remotely).
-- **Thread browser (`/browse`):** Friendly UI to run the same read-only MCP tools by hand (chats, search, context, media) for testing — same localhost / passphrase auth as `/logs`.
+- **Thread browser (`/browse`):** Friendly UI to run the same read-only MCP tools by hand (chats, search, context, inline media) — calls go through the real MCP tools and show up in `/logs` as "Browse UI". Same localhost / passphrase auth as `/logs`.
 - **Ready for cloud AI agents out of the box:** Includes a self-hosted **OAuth 2.1** authorization server (RFC 8414, RFC 9728, RFC 7591 Dynamic Client Registration, PKCE `S256`, rotating refresh tokens, revocation) with a local browser passphrase approval screen, plus an optional static Bearer token mode (`--api-key`).
 
 ---
@@ -23,7 +23,7 @@ Built on the official MCP Python SDK (`mcp` v2), it supports both local **`stdio
 
 - **macOS** with **WhatsApp Desktop** installed and synced (`~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite`, or WhatsApp Business `group.net.whatsapp.WhatsAppSMB.shared`)
 - **Python 3.11+** and **[`uv`](https://docs.astral.sh/uv/)**
-- **Full Disk Access** granted to whichever app launches the server (Terminal, Cursor, Claude Desktop, etc.) in *System Settings → Privacy & Security → Full Disk Access*
+- **Full Disk Access** granted to whichever app launches the server (Terminal, Cursor, Claude Desktop, etc.) in *System Settings → Privacy & Security → Full Disk Access*. For the background services, `install.sh` uses a uv-managed Python (not Homebrew's, whose path changes on every `brew upgrade` and silently drops the permission) and prints the interpreter path to add.
 
 ---
 
@@ -157,8 +157,7 @@ All tools are annotated with `readOnlyHint=True`, `destructiveHint=False`, `idem
 | `list_chats` | List conversations by recent activity; filter by `query` (matches resolved contact names/phones/JIDs), `chat_type` (`all`, `direct`, `group`, `community`, `channel`, `broadcast`, `status`), `only_unread`, `include_archived`, with pagination. |
 | `get_chat_info` | Detailed chat metadata: message counts, date range, starred count, group creation info, and full participant list with admin status and resolved names. |
 | `get_messages` | Read messages from a chat chronologically with `limit`/`offset`, `after`/`before` ISO-8601 date filters, `sender` filter (name, phone, JID, or `"me"`), `include_system`, and `oldest_first`. |
-| `search_messages` | Search message text and media captions (`query`, `exact_phrase`, `mode=auto\|fts\|like`, `sender`, `after`/`before`, `message_type`, `starred_only`). Default uses FTS5 when the sidecar index is available. |
-| `deep_search` | Exhaustive contiguous substring search (SQL LIKE) when FTS misses fragments / odd punctuation. |
+| `search_messages` | Search message text and media captions (`query`, `exact_phrase`, `mode=auto\|like`, `sort=recent\|relevance`, `sender`, `after`/`before`, `message_type`, `starred_only`). Default uses the FTS5 index (word/prefix match, newest first); `mode="like"` matches substrings inside words. |
 | `get_message_context` | Fetch `before_count` and `after_count` messages surrounding a `message_id` returned by `search_messages`. |
 | `get_media` | Retrieve downloaded media attachments (images, audio, PDFs, documents, stickers, thumbnails) for a `message_id`. Returns a persistent signed `media_url` in HTTP mode, clear `display_hint`, and a fast vision preview (`max_dimension=1280` by default, or `original_resolution=True`). |
 | `search_contacts` | Search unified contacts across `ContactsV2.sqlite`, `LID.sqlite`, push names, and direct chats (includes `direct_chat_id`). |
@@ -194,7 +193,7 @@ CLI flags override environment variables (automatically loaded from `local/.env`
 | `--allow-any-host` | `WHATSAPP_MCP_ALLOW_ANY_HOST` | `false` | Disable `Host` header DNS rebinding check. |
 | `--stateful-http` | `WHATSAPP_MCP_STATEFUL_HTTP` | `false` | Use stateful Streamable HTTP sessions instead of stateless mode. |
 | `--audit-log-db` | `WHATSAPP_MCP_AUDIT_LOG_DB` | `~/.config/whatsapp-mcp/audit_log.sqlite` | SQLite file recording agent requests, responses, and stats (`start-remote.sh` defaults to `local/audit_log.sqlite`). |
-| — | `WHATSAPP_MCP_SEARCH_INDEX_DB` | `~/.config/whatsapp-mcp/search_index.sqlite` | Sidecar FTS5 index path (colocated with the audit DB when that env is set). Set `WHATSAPP_MCP_SEARCH_INDEX=0` to disable. |
+| — | `WHATSAPP_MCP_SEARCH_INDEX_DB` | `~/.config/whatsapp-mcp/search_index.sqlite` | FTS5 index path (colocated with the audit DB when that env is set). Delete the file to force a rebuild. Set `WHATSAPP_MCP_SEARCH_INDEX=0` to disable. |
 | `--no-audit-log` | `WHATSAPP_MCP_AUDIT_LOG` | `false` | Disable persistent audit logging and the `/logs` HTML viewer. |
 | `--view-logs` | — | `false` | Launch the standalone localhost Activity Log Viewer (`http://127.0.0.1:8765/logs`) without starting the MCP endpoint (add `--open` to open in browser). |
 | `--media-key-file` | `WHATSAPP_MCP_MEDIA_KEY_FILE` | `~/.config/whatsapp-mcp/media_signing.key` | Persistent `0600` HMAC key file for signed `/media/` URLs (`start-remote.sh` defaults to `local/media_signing.key`). |
@@ -208,6 +207,8 @@ CLI flags override environment variables (automatically loaded from `local/.env`
 ## Security & Privacy
 
 - **Read-only database access:** Every SQLite connection opens with `file:...?mode=ro` and executes `PRAGMA query_only = ON`.
+- **Local copies:** The search index, audit log, OAuth state, media key and backups are `0600` files in `0700` directories. The search index contains message text.
+- **Viewer pages:** `/browse` and `/logs` use a strict Content-Security-Policy (`script-src 'self'`, UI code served from `/static/`). Attachments that a browser could execute (HTML, SVG, …) are always served as downloads.
 - **OAuth 2.1 hardening:** PKCE (`S256`) enforced on all auth code exchanges, single-use authorization codes, rotating refresh tokens, RFC 8707 resource audience validation, CSRF-protected approval form with `SameSite=Lax` + `HttpOnly` cookie, brute-force lockout (5 failed attempts / 5 minutes), and SHA-256 hashed token storage (`0600` file permissions).
 - **Instant revocation:** Run `uv run whatsapp-mcp --oauth-reset` (or delete `local/oauth_state.sqlite`) to immediately invalidate all connected cloud clients.
 - **Privacy note:** Messages retrieved by a cloud AI agent are sent to that provider's servers as tool output. Only connect providers you trust with your chat history.
@@ -233,7 +234,12 @@ whatsapp-mcp/
 │   ├── media_urls.py  # Persistent HMAC-SHA256 signed media URL signer & verifier
 │   ├── oauth.py       # Self-hosted OAuth 2.1 provider & passphrase approval UI
 │   ├── audit.py       # Persistent SQLite audit logger, media gallery & agent resolver
-│   ├── audit_ui.py    # Built-in HTML Activity Log Viewer (/logs) & JSON API
+│   ├── audit_ui.py    # Activity Log Viewer routes (/logs), sign-in & JSON API
+│   ├── browse_ui.py   # Thread browser routes (/browse) running the real MCP tools
+│   ├── home_ui.py     # Landing page (/)
+│   ├── search_index.py # FTS5 sidecar index (background sync + reconcile)
+│   ├── ui_assets.py   # Loads pages and serves /static/*
+│   ├── static/        # HTML, CSS and JS for /, /browse, /logs and sign-in
 │   ├── server.py      # MCPServer tools, resources, /media/ handler, and ASGI app builder
 │   └── __main__.py    # CLI entrypoint
 ├── tests/

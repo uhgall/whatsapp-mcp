@@ -1,0 +1,39 @@
+/* Shared tokens and page chrome for Home, Browse and Sign in. */
+:root {
+  --bg: #0c1220;
+  --panel: #121a2b;
+  --panel-2: #182338;
+  --line: #243149;
+  --text: #e8eef9;
+  --muted: #8fa0bb;
+  --accent: #3dd68c;
+  --accent-dim: rgba(61, 214, 140, 0.14);
+  --accent-line: rgba(61, 214, 140, 0.35);
+  --danger: #f07178;
+  --radius: 12px;
+  --font: "IBM Plex Sans", "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; min-height: 100vh; color: var(--text); font-family: var(--font);
+  background:
+    radial-gradient(1100px 520px at 8% -12%, #163024 0%, transparent 55%),
+    radial-gradient(800px 420px at 100% 0%, #1a2540 0%, transparent 50%),
+    var(--bg);
+}
+code { font-family: var(--mono); color: #c6d4ea; }
+.badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: var(--accent-dim); color: var(--accent);
+  border: 1px solid var(--accent-line); border-radius: 999px;
+  font-size: 12px; font-weight: 650; padding: 4px 10px; margin-bottom: 14px;
+}
+.centered {
+  display: flex; align-items: center; justify-content: center; padding: 24px;
+}
+.panel-card {
+  background: var(--panel); border: 1px solid var(--line);
+  border-radius: 14px; padding: 28px 26px; box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+}
+.logout-form { display: inline; margin: 0; }

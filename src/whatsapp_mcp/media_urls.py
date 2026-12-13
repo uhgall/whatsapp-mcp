@@ -10,9 +10,13 @@ import re
 import secrets
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlencode
+
+from starlette.responses import FileResponse, Response
 
 DEFAULT_MEDIA_KEY_PATH = Path("~/.config/whatsapp-mcp/media_signing.key").expanduser()
 
@@ -43,16 +47,61 @@ def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_FILE_HASH_CACHE: OrderedDict[tuple[str, int, int], str] = OrderedDict()
+_FILE_HASH_CACHE_MAX = 2048
+_FILE_HASH_LOCK = threading.Lock()
+
+
 def sha256_file(path: Path) -> str:
-    """Return lowercase 64-char hex SHA-256 digest of a file using streaming reads."""
+    """Return lowercase 64-char hex SHA-256 digest of a file, cached by (path, size, mtime)."""
+    st = path.stat()
+    key = (str(path), st.st_size, st.st_mtime_ns)
+    with _FILE_HASH_LOCK:
+        cached = _FILE_HASH_CACHE.get(key)
+        if cached is not None:
+            _FILE_HASH_CACHE.move_to_end(key)
+            return cached
     h = hashlib.sha256()
     with path.open("rb") as fh:
         while True:
-            chunk = fh.read(65536)
+            chunk = fh.read(1024 * 1024)
             if not chunk:
                 break
             h.update(chunk)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    with _FILE_HASH_LOCK:
+        _FILE_HASH_CACHE[key] = digest
+        while len(_FILE_HASH_CACHE) > _FILE_HASH_CACHE_MAX:
+            _FILE_HASH_CACHE.popitem(last=False)
+    return digest
+
+
+def attachment_content_hash(attachment: Any) -> str | None:
+    """SHA-256 of an attachment's bytes, from memory when loaded or streamed from disk otherwise."""
+    if getattr(attachment, "data", None) is not None:
+        return sha256_bytes(attachment.data)
+    local = getattr(attachment, "local_path", None)
+    if local:
+        try:
+            return sha256_file(Path(local))
+        except OSError:
+            return None
+    return None
+
+
+def attachment_response(
+    attachment: Any,
+    *,
+    filename: str,
+    disposition: str = "inline",
+    headers: dict[str, str] | None = None,
+) -> Response:
+    """HTTP response for a located attachment: streams files from disk (with Range support)."""
+    mime = attachment.mime_type or "application/octet-stream"
+    hdrs = {**(headers or {}), "Content-Disposition": f'{disposition}; filename="{filename}"'}
+    if attachment.data is not None:
+        return Response(content=attachment.data, media_type=mime, headers=hdrs)
+    return FileResponse(attachment.local_path, media_type=mime, headers=hdrs)
 
 
 def is_valid_content_hash(value: str) -> bool:

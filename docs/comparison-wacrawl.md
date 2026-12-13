@@ -36,7 +36,7 @@ OURS
 | Primary client | Any MCP client, local **or cloud** | Claude Desktop (stdio); other MCP clients possible |
 | Freshness default | Always live | Archive ≤6h stale; `recent_messages` / attachment tools hybrid-live |
 | History beyond Desktop | Only what’s on Mac now | Archive survives eviction; optional iPhone backup import |
-| Search | Live SQL / LIKE | FTS5 + `deep_search` substring; voice transcripts in search |
+| Search | FTS5 sidecar (prefix match) + `mode="like"` substring | FTS5 + `deep_search` substring; voice transcripts in search |
 | Media for agents | MCP image/audio + signed URLs + OOXML extract | `sips` JPEG + `textutil` Word; export to disk; PDFs as first-page image |
 | Voice notes | Metadata / audio bytes | Local Whisper (MLX), vocabulary, background + on-demand |
 | Writing | Never | Draft / queue / opt-in send with rate limits + kill switch |
@@ -56,7 +56,7 @@ OURS
 | Tool | Source | Role |
 | --- | --- | --- |
 | `search_messages` | archive FTS (+ voice DB) | Default search |
-| `deep_search` | archive `LIKE` | Substrings when FTS misses |
+| `deep_search` | archive `LIKE` | Substrings when FTS misses (ours: `search_messages(mode="like")`) |
 | `list_chats` | archive | Recent / by volume / unread |
 | `read_chat` | archive | Chronological thread |
 | `recent_messages` | **live** ChatStorage | Seconds-fresh “did they reply?” |
@@ -146,7 +146,7 @@ OURS
 4. **Caption field rules documented in tool schemas**  
    Document/enforce: images/videos → caption from media title; documents → filename vs caption split. They burned real bugs on this; our code already partly does it — make it agent-obvious.
 
-5. **`deep_search` or dual-mode search** — **Done** (`deep_search` tool + `search_messages(mode=…)`).
+5. **`deep_search` or dual-mode search** — **Done** as `search_messages(mode="like")`; a separate `deep_search` tool was dropped as redundant.
 
 6. **Export-to-folder tool (read-only)** — **Skip** (signed URLs / local paths cover it).
 
@@ -193,7 +193,7 @@ OURS
 | 4 | `export_media` tool | Unlocks “save the contract photo” without leaving MCP | Skip — signed `media_url` covers remote; local path in metadata |
 | 5 | `find_attachments` | “Show me the PDF Laura sent” UX better than search → get_media | **TODO** |
 | 6 | Whisper sidecar + searchable transcripts | Closes the biggest content gap (voice notes) | **TODO** |
-| 7 | FTS mirror + `deep_search` | Closes the biggest retrieval gap | Done — sidecar FTS5 (`search_index.sqlite`) + `deep_search` tool; `search_messages(mode=auto\|fts\|like)` |
+| 7 | FTS mirror + substring mode | Closes the biggest retrieval gap | Done — sidecar FTS5 (`search_index.sqlite`, background sync + reconcile); `search_messages(mode=auto\|like, sort=recent\|relevance)` |
 | 8 | PDF first-page `sips` preview | Vision workaround when clients can’t take PDF bytes | Skip — agents can read PDFs / signed URLs directly |
 | 9 | Human thread browser | Manual MCP tool exercise with a friendly UI | Done — `/browse` (same auth as `/logs`) |
 | 10 | Draft/send via WhatsApp.app | Closed reply loop | Won’t do — stay read-only |

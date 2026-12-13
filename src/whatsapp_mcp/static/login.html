@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WhatsApp MCP · Sign in</title>
+  <link rel="stylesheet" href="/static/common.css" />
+  <link rel="stylesheet" href="/static/login.css" />
+</head>
+<body class="centered">
+  <div class="panel-card">
+    <div class="badge">WhatsApp MCP</div>
+    <h1>Sign in</h1>
+    <p>Remote access to Browse and the Activity log requires your server passphrase or API key. Local access at <code>127.0.0.1</code> needs no login.</p>
+    <!--ERROR-->
+    <form method="post" action="/logs/login">
+      <input type="hidden" name="next" id="next" value="/logs" />
+      <label for="password">Server passphrase / API key</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" autofocus required />
+      <button type="submit">Sign in</button>
+    </form>
+  </div>
+  <script src="/static/login.js"></script>
+</body>
+</html>

@@ -12,8 +12,7 @@ delete, or mark messages as read.
 
 1. `list_chats` (optional `query`) or `search_contacts` → get `chat_id` / `jid`.
 2. `get_messages` with `chat_id` or `jid` → read a thread (`after` / `before`, pagination).
-3. `search_messages` for keywords across chats (FTS by default) → `get_message_context(message_id)` for surrounding turns.
-   If FTS misses a fragment / company name / odd code, call `deep_search` (substring LIKE).
+3. `search_messages` for keywords across chats → `get_message_context(message_id)` for surrounding turns.
 4. `get_recent_activity` for a cross-chat summary of the last N hours.
 5. `get_media(message_id)` for images, voice notes, documents, stickers, or thumbnails.
 
@@ -26,9 +25,14 @@ downloaded by Desktop).
 
 ## Search & names
 
-- `search_messages` uses a local FTS5 index when available (`mode` in the result: `fts` or `like`).
+- `search_messages` uses a local full-text index by default: every term must match a whole word or
+  the start of a word (`invoic` finds "invoice"), newest results first. Pass `sort="relevance"`
+  to rank by match quality instead.
+- If a search misses something that sits *inside* a word or code (order numbers, partial IDs,
+  hyphenated names), retry with `mode="like"` — exhaustive substring matching, slower.
 - Prefer exact phrases with `exact_phrase=true` when the user quotes wording.
-- Use `deep_search` only after a normal search misses a contiguous substring (partial IDs, hyphenated names).
+- `index_status: "building"` in a result means the index is still being built; that search already
+  used substring matching, so results are complete.
 - Contacts and group senders may be saved under nicknames. If a name lookup fails, try
   `list_chats(query=…)` / `search_contacts`, or ask how the person is saved in WhatsApp.
 - Modern WhatsApp uses `@lid` IDs; this server resolves them to names/phones when possible.

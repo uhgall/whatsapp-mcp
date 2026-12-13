@@ -8,6 +8,7 @@ import io
 import json
 import re
 import sqlite3
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,6 +40,7 @@ from whatsapp_mcp.server import build_http_app, create_server
 def _isolate_audit_log_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Ensure unit tests never write to the user's real ~/.config/whatsapp-mcp/audit_log.sqlite."""
     monkeypatch.setenv("WHATSAPP_MCP_AUDIT_LOG_DB", str(tmp_path / "test_audit_log.sqlite"))
+    monkeypatch.setenv("WHATSAPP_MCP_SEARCH_INDEX_DB", str(tmp_path / "test_search_index.sqlite"))
 
 
 def _to_apple(dt: datetime) -> float:
@@ -463,25 +465,107 @@ def test_search_messages_and_context(sample_whatsapp_dir: Path) -> None:
     assert ctx["messages"][1]["is_target"] is True
 
 
-def test_fts_and_deep_search(sample_whatsapp_dir: Path, tmp_path: Path) -> None:
+def test_fts_match_escaping_and_prefixes() -> None:
+    from whatsapp_mcp.search_index import MessageSearchIndex
+
+    build = MessageSearchIndex.build_fts_match
+    # Words ending in OR/AND/NOT must survive intact; operators are inert inside quotes.
+    assert build("color brand cannot") == '"color"* AND "brand"* AND "cannot"*'
+    assert build("cats OR dogs") == '"cats"* AND "OR"* AND "dogs"*'
+    assert build('say "hi"') == '"say"* AND """hi"""*'
+    assert build("- * ()") is None
+    assert build("100% golden", exact_phrase=True) == '"100% golden"'
+    assert build("   ") is None
+
+
+def test_fts_index_build_search_and_reconcile(sample_whatsapp_dir: Path, tmp_path: Path) -> None:
+    import stat as stat_mod
+
+    from whatsapp_mcp.search_index import MessageSearchIndex
+
+    index_path = tmp_path / "idx" / "search_index.sqlite"
+    index = MessageSearchIndex(index_path)
+    repo = WhatsAppRepository(sample_whatsapp_dir, search_index=index)
+
+    # Index holds plaintext message bodies: owner-only permissions.
+    assert stat_mod.S_IMODE(index_path.stat().st_mode) == 0o600
+    assert stat_mod.S_IMODE(index_path.parent.stat().st_mode) == 0o700
+
+    # Before the first build completes, searches fall back to LIKE and say so.
+    pending = repo.search_messages(query="dinner")
+    assert pending["mode"] == "like"
+    assert pending["index_status"] == "building"
+
+    info = index.sync(repo.chat_db_path)
+    assert info["complete"] is True
+    assert index.ready
+
+    dinner = repo.search_messages(query="dinner")
+    assert dinner["mode"] == "fts"
+    assert [m["message_id"] for m in dinner["messages"]] == [101]  # status chat excluded
+
+    # Word prefixes match ("driv" -> "driving", "drive").
+    driv = repo.search_messages(query="driv")
+    assert sorted(m["message_id"] for m in driv["messages"]) == [301, 302]
+    # Recent-first by default; relevance is opt-in.
+    assert [m["message_id"] for m in driv["messages"]] == [302, 301]
+    assert repo.search_messages(query="driv", sort="relevance")["sort"] == "relevance"
+
+    # Captions are indexed; exact phrase works through FTS too.
+    caption = repo.search_messages(query="100% golden", exact_phrase=True)
+    assert [m["message_id"] for m in caption["messages"]] == [102]
+
+    # Substring inside a word needs LIKE mode.
+    assert repo.search_messages(query="abin")["count"] == 0
+    assert repo.search_messages(query="abin", mode="like")["count"] == 1
+
+    # Edits, deletions and starring in WhatsApp are applied by reconcile().
+    conn = sqlite3.connect(repo.chat_db_path)
+    conn.execute("UPDATE ZWAMESSAGE SET ZTEXT = 'Book the treehouse instead' WHERE Z_PK = 303")
+    conn.execute("UPDATE ZWAMESSAGE SET ZTEXT = NULL WHERE Z_PK = 304")
+    conn.execute("UPDATE ZWAMESSAGE SET ZSTARRED = 1 WHERE Z_PK = 302")
+    conn.commit()
+    conn.close()
+
+    rec = index.reconcile(repo.chat_db_path)
+    assert rec["updated"] == 2 and rec["deleted"] == 1
+    assert repo.search_messages(query="cabin")["count"] == 0
+    assert [m["message_id"] for m in repo.search_messages(query="treehouse")["messages"]] == [303]
+    assert repo.search_messages(query="snacks")["count"] == 0
+    starred = repo.search_messages(query="drive", starred_only=True)
+    assert [m["message_id"] for m in starred["messages"]] == [302]
+
+    # New messages are appended by sync; a restored (smaller) ChatStorage triggers a rebuild.
+    conn = sqlite3.connect(repo.chat_db_path)
+    conn.execute(
+        "INSERT INTO ZWAMESSAGE (Z_PK, ZISFROMME, ZMESSAGETYPE, ZSORT, ZSTARRED, ZCHATSESSION, ZMESSAGEDATE, ZTEXT) "
+        "VALUES (900, 1, 0, 9, 0, 1, 900000000, 'Pancakes tomorrow')"
+    )
+    conn.commit()
+    assert index.sync(repo.chat_db_path)["indexed"] == 1
+    assert repo.search_messages(query="pancake")["count"] == 1
+    conn.execute("DELETE FROM ZWAMESSAGE WHERE Z_PK >= 500")
+    conn.commit()
+    conn.close()
+    rebuilt = index.sync(repo.chat_db_path)
+    assert rebuilt["rebuilt"] is True
+    assert repo.search_messages(query="pancake")["count"] == 0
+
+
+def test_fts_background_thread(sample_whatsapp_dir: Path, tmp_path: Path) -> None:
     from whatsapp_mcp.search_index import MessageSearchIndex
 
     index = MessageSearchIndex(tmp_path / "search_index.sqlite")
     repo = WhatsAppRepository(sample_whatsapp_dir, search_index=index)
-
-    dinner = repo.search_messages(query="dinner")
-    assert dinner["mode"] == "fts"
-    assert [m["message_id"] for m in dinner["messages"]] == [101]
-
-    # Contiguous substring that FTS tokenizes poorly — deep_search still finds it
-    deep = repo.deep_search(query="100% golden")
-    assert deep["mode"] == "deep"
-    assert [m["message_id"] for m in deep["messages"]] == [102]
-
-    # Force LIKE path
-    like = repo.search_messages(query="cabin", mode="like")
-    assert like["mode"] == "like"
-    assert like["count"] == 1
+    index.start_background(repo.chat_db_path, refresh_interval=0.05)
+    try:
+        deadline = time.time() + 5
+        while not index.ready and time.time() < deadline:
+            time.sleep(0.02)
+        assert index.ready
+        assert repo.search_messages(query="cabin")["mode"] == "fts"
+    finally:
+        index.stop_background()
 
 
 def test_contacts_recent_activity_and_stats(sample_whatsapp_dir: Path) -> None:
@@ -514,7 +598,6 @@ async def test_mcp_tools_and_resources(sample_whatsapp_dir: Path) -> None:
         "get_chat_info",
         "get_messages",
         "search_messages",
-        "deep_search",
         "get_message_context",
         "search_contacts",
         "get_recent_activity",
@@ -1464,12 +1547,24 @@ def test_browse_ui_tools(sample_whatsapp_dir: Path) -> None:
         page = client.get("/browse", headers={"Host": "127.0.0.1:8765"})
         assert page.status_code == 200
         assert "WhatsApp MCP · Browse" in page.text
-        assert "deep_search" in page.text
+        assert '<script src="/static/browse.js"></script>' in page.text
+        assert "<!--" not in page.text.split("<body", 1)[1].split("<header", 1)[0]
+        csp = page.headers["content-security-policy"]
+        assert "script-src 'self'" in csp and "unsafe-inline" not in csp.split("script-src", 1)[1].split(";")[0]
+        assert "media-src 'self'" in csp and "frame-src 'self'" in csp
+
+        # UI assets are served from the package; anything else under /static is 404.
+        js = client.get("/static/browse.js", headers={"Host": "127.0.0.1:8765"})
+        assert js.status_code == 200 and js.headers["content-type"].startswith("text/javascript")
+        css = client.get("/static/common.css", headers={"Host": "127.0.0.1:8765"})
+        assert css.status_code == 200 and css.headers["content-type"].startswith("text/css")
+        for bad_name in ("browse.html", "..%2Fserver.py", ".hidden.js", "missing.js"):
+            assert client.get(f"/static/{bad_name}", headers={"Host": "127.0.0.1:8765"}).status_code == 404
 
         catalog = client.get("/api/browse/catalog", headers={"Host": "127.0.0.1:8765"}).json()
         tool_ids = {t["id"] for t in catalog["tools"]}
         assert "list_chats" in tool_ids
-        assert "deep_search" in tool_ids
+        assert "deep_search" not in tool_ids
 
         chats = client.post(
             "/api/browse/tool",
@@ -1523,6 +1618,33 @@ def test_browse_ui_tools(sample_whatsapp_dir: Path) -> None:
         preview = client.get(mbody["preview_url"], headers={"Host": "127.0.0.1:8765"})
         assert preview.status_code == 200
         assert preview.content == b"fake-jpeg"
+        assert preview.headers["content-disposition"].startswith("inline")
+        # Streamed from disk with byte-range support (needed for video seeking in Safari).
+        partial = client.get(mbody["preview_url"], headers={"Host": "127.0.0.1:8765", "Range": "bytes=0-3"})
+        assert partial.status_code == 206
+        assert partial.content == b"fake"
+        download = client.get(mbody["download_url"], headers={"Host": "127.0.0.1:8765"})
+        assert download.headers["content-disposition"].startswith("attachment")
+
+        # Errors are reported without server tracebacks.
+        err = client.post(
+            "/api/browse/tool",
+            headers={
+                "Host": "127.0.0.1:8765",
+                "X-Requested-With": "whatsapp-mcp-viewer",
+                "Content-Type": "application/json",
+            },
+            json={"name": "get_messages", "arguments": {"chat_id": 99999}},
+        )
+        assert err.status_code == 400
+        assert set(err.json()) == {"error", "duration_ms"}
+        assert "Traceback" not in err.text
+
+        # Browse calls run through the MCP tools and land in the audit log under the viewer identity.
+        events = mcp.audit_logger.list_events(agent_id="viewer:browse", limit=50)["events"]
+        actions = {e["action"] for e in events}
+        assert {"list_chats", "search_messages", "get_media", "get_messages"} <= actions
+        assert all(e["agent_name"] == "Browse UI (local)" for e in events)
 
 
 def test_standalone_viewer_localhost_only(sample_whatsapp_dir: Path, tmp_path: Path) -> None:
@@ -1542,6 +1664,69 @@ def test_standalone_viewer_localhost_only(sample_whatsapp_dir: Path, tmp_path: P
             headers={"Host": "evil.example.com", "X-Forwarded-For": "203.0.113.1"},
         )
         assert r_remote.status_code == 403
+
+        # Without an MCP server to run tools through, /browse is not mounted.
+        assert client.get("/browse", headers={"Host": "127.0.0.1:8765"}).status_code == 404
+
+
+def test_standalone_viewer_browse_runs_audited_tools(sample_whatsapp_dir: Path, tmp_path: Path) -> None:
+    audit = AuditLogger(db_path=tmp_path / "standalone.sqlite")
+    mcp, repo = create_server(db_dir=sample_whatsapp_dir, audit_logger=audit)
+    app = build_standalone_viewer_app(audit, repo=repo, mcp=mcp)
+
+    with TestClient(app, client=("127.0.0.1", 55555)) as client:
+        local = {"Host": "127.0.0.1:8765"}
+        assert client.get("/", headers=local).status_code == 200
+        assert client.get("/static/logs.js", headers=local).status_code == 200
+        r = client.post(
+            "/api/browse/tool",
+            headers={**local, "X-Requested-With": "whatsapp-mcp-viewer"},
+            json={"name": "search_messages", "arguments": {"query": "cabin", "mode": "like"}},
+        )
+        assert r.status_code == 200
+        assert r.json()["result"]["count"] == 1
+    assert audit.list_events(agent_id="viewer:browse")["total"] == 1
+
+
+def test_browse_remote_requires_login(sample_whatsapp_dir: Path) -> None:
+    mcp, _ = create_server(db_dir=sample_whatsapp_dir, viewer_api_key="correct-horse-battery")
+    app = build_http_app(mcp, api_key=None, public_url=None)
+    remote = {"Host": "tunnel.example.com", "X-Forwarded-For": "203.0.113.9"}
+
+    with TestClient(app, client=("127.0.0.1", 55555)) as client:
+        page = client.get("/browse", headers=remote, follow_redirects=False)
+        assert page.status_code == 302
+        assert page.headers["location"] == "/logs/login?next=/browse"
+        api = client.post(
+            "/api/browse/tool",
+            headers={**remote, "X-Requested-With": "whatsapp-mcp-viewer"},
+            json={"name": "list_chats", "arguments": {}},
+        )
+        assert api.status_code == 401
+        assert client.get("/api/browse/media/102", headers=remote).status_code == 401
+
+        login = client.get("/logs/login?next=/browse", headers=remote)
+        assert login.status_code == 200 and "Sign in" in login.text
+        bad = client.post("/logs/login", headers=remote, data={"password": "<b>nope</b>", "next": "/browse"})
+        assert bad.status_code == 401 and "Incorrect passphrase" in bad.text and "<b>nope" not in bad.text
+        ok = client.post(
+            "/logs/login",
+            headers=remote,
+            data={"password": "correct-horse-battery", "next": "/browse"},
+            follow_redirects=False,
+        )
+        assert ok.status_code == 302 and ok.headers["location"] == "/browse"
+        authed = client.post(
+            "/api/browse/tool",
+            headers={**remote, "X-Requested-With": "whatsapp-mcp-viewer"},
+            json={"name": "list_chats", "arguments": {"limit": 5}},
+        )
+        assert authed.status_code == 200
+        assert "Sign out" in client.get("/browse", headers=remote).text
+
+    events = mcp.audit_logger.list_events(agent_id="viewer:browse-remote")["events"]
+    assert [e["action"] for e in events] == ["list_chats"]
+    assert events[0]["agent_name"] == "Browse UI (remote)"
 
 
 def _make_synthetic_png(width: int, height: int, *, noisy: bool = False) -> bytes:

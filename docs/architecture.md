@@ -1,6 +1,6 @@
 # Architecture
 
-High-level design of `whatsapp-mcp` as of v0.2.0.
+High-level design of `whatsapp-mcp` as of v0.3.0.
 
 One Python process reads WhatsApp Desktop’s SQLite **live, read-only**, and exposes it as MCP tools to local and cloud agents. Optional HTTP mode adds OAuth, signed media URLs, audit, and human UIs.
 
@@ -23,7 +23,7 @@ One Python process reads WhatsApp Desktop’s SQLite **live, read-only**, and ex
                     │  ┌────────────┐  ┌────────────────────┐ │
                     │  │ db.py      │  │ search_index.py    │ │
                     │  │ live RO    │◄─┤ FTS5 sidecar       │ │
-                    │  │ ChatStorage│  │ (incremental)      │ │
+                    │  │ ChatStorage│  │ (background sync)  │ │
                     │  │ ContactsV2 │  └────────────────────┘ │
                     │  │ LID        │                          │
                     │  └─────┬──────┘  ┌────────────────────┐ │
@@ -53,9 +53,10 @@ One Python process reads WhatsApp Desktop’s SQLite **live, read-only**, and ex
 | --- | --- |
 | **Source of truth** | WhatsApp Desktop DBs + media files on disk. We never write them. |
 | **Repository (`db.py`)** | Short-lived `mode=ro` connections, JID/LID/name resolution, message formatting, media reads, blob sanitization. |
-| **Search sidecar** | Optional FTS5 index fed from ChatStorage; `search_messages` prefers it, `deep_search` falls back to LIKE. |
+| **Search sidecar** | FTS5 index fed from ChatStorage on a background thread (appends new rows every 30 s, reconciles edits/deletions/stars every 30 min, rebuilds if ChatStorage is restored or the schema changes). `search_messages` uses it once built, LIKE before that or with `mode="like"`. |
 | **MCP surface** | Tools + handshake instructions. Stdio for local hosts; Streamable HTTP for cloud. |
-| **HTTP extras** | OAuth 2.1 approval, signed content-addressed `/media/` URLs, audit log, `/` · `/browse` · `/logs`. |
+| **HTTP extras** | OAuth 2.1 approval, signed content-addressed `/media/` URLs (streamed from disk with Range support), audit log, `/` · `/browse` · `/logs`. |
+| **Human UIs** | Plain HTML/CSS/JS in `src/whatsapp_mcp/static/`, served at `/static/*` and loaded by `ui_assets.py`. `/browse` runs tools through the MCP server (`call_tool_as`), so its calls are audited like agents'. |
 | **Ops** | `install.sh` + LaunchAgents; remote via ngrok; backups without touching WhatsApp. |
 
 ## Design constraints

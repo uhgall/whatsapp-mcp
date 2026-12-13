@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import logging
 import mimetypes
 import os
 import re
@@ -20,10 +21,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+logger = logging.getLogger(__name__)
+
 # Apple CoreData epoch starts at 2001-01-01T00:00:00Z
 APPLE_EPOCH_OFFSET = 978307200
 
 DEFAULT_MAX_MEDIA_BYTES = 5 * 1024 * 1024  # 5 MiB
+# Ceiling for bytes held in memory and base64-inlined into MCP tool/resource responses
+# (base64 adds ~33%). HTTP routes stream files from disk instead and are not bound by this.
 HARD_MAX_MEDIA_BYTES = 20 * 1024 * 1024  # 20 MiB
 MAX_TEXT_MEDIA_CHARS = 200_000
 MAX_OOXML_UNCOMPRESSED_BYTES = 10 * 1024 * 1024
@@ -690,7 +695,6 @@ class WhatsAppRepository:
         *,
         cache_ttl_seconds: float = 30.0,
         search_index: Any | None = None,
-        search_index_path: str | Path | None = None,
     ) -> None:
         self.db_dir = resolve_db_dir(db_dir)
         self.chat_db_path = self.db_dir / "ChatStorage.sqlite"
@@ -704,30 +708,7 @@ class WhatsAppRepository:
         self._lid_to_phone_jid: dict[str, str] = {}
         self._phone_jid_to_lid: dict[str, str] = {}
         self._media_item_cols: set[str] | None = None
-        self._search_index = search_index
-        self._search_index_path = search_index_path
-        self._search_index_disabled = False
-
-    def _get_search_index(self) -> Any | None:
-        """Lazy-load the FTS sidecar (optional dependency path kept out of unit tests by default)."""
-        if self._search_index_disabled:
-            return None
-        if self._search_index is not None:
-            return self._search_index
-        # Only auto-create when an explicit path (or env) is provided — tests stay LIKE-only unless wired.
-        path = self._search_index_path
-        if path is None:
-            path = os.environ.get("WHATSAPP_MCP_SEARCH_INDEX_DB")
-        if not path:
-            return None
-        try:
-            from whatsapp_mcp.search_index import MessageSearchIndex
-
-            self._search_index = MessageSearchIndex(path)
-            return self._search_index
-        except Exception:
-            self._search_index_disabled = True
-            return None
+        self.search_index = search_index
 
     def _media_item_columns(self, conn: sqlite3.Connection) -> set[str]:
         if self._media_item_cols is None:
@@ -1507,15 +1488,18 @@ class WhatsAppRepository:
         starred_only: bool = False,
         exact_phrase: bool = False,
         mode: str = "auto",
+        sort: str = "recent",
         limit: int = 30,
         offset: int = 0,
     ) -> dict[str, Any]:
         """Search messages across all chats or within a specific chat.
 
         ``mode``:
-          - ``auto`` (default): FTS5 sidecar when available, else LIKE
-          - ``fts``: require FTS (falls back to LIKE if index unavailable)
-          - ``like``: token AND via SQL LIKE (no FTS)
+          - ``auto`` (default): FTS5 sidecar once its initial build is done, else LIKE
+          - ``fts``: same as auto (kept for explicitness)
+          - ``like``: SQL LIKE substring match per term (exhaustive, slower)
+
+        ``sort``: ``recent`` (newest first, default) or ``relevance`` (BM25; FTS only).
         """
         self._ensure_contact_cache()
         limit = max(1, min(limit, 100))
@@ -1523,6 +1507,9 @@ class WhatsAppRepository:
         mode_norm = (mode or "auto").strip().lower()
         if mode_norm not in {"auto", "fts", "like"}:
             raise ValueError("Invalid mode. Use 'auto', 'fts', or 'like'.")
+        sort_norm = (sort or "recent").strip().lower()
+        if sort_norm not in {"recent", "relevance"}:
+            raise ValueError("Invalid sort. Use 'recent' or 'relevance'.")
 
         type_codes: tuple[int, ...] | None = None
         if message_type:
@@ -1536,23 +1523,26 @@ class WhatsAppRepository:
         after_apple = iso_to_apple_ts(after, end_of_day_if_date_only=False) if after else None
         before_apple = iso_to_apple_ts(before, end_of_day_if_date_only=True) if before else None
 
-        used_mode = "like"
-        index_info: dict[str, Any] | None = None
         fts_ids: list[int] | None = None
+        index_status: str | None = None
 
-        want_fts = mode_norm in {"auto", "fts"} and bool(query and query.strip()) and not sender
-        if want_fts:
-            index = self._get_search_index()
-            if index is not None:
-                try:
-                    with self._connect(self.chat_db_path) as conn:
-                        if chat_id is not None or jid:
+        index = self.search_index
+        want_fts = mode_norm != "like" and bool(query and query.strip()) and not sender
+        if want_fts and index is not None:
+            try:
+                if not index.ready:
+                    index_status = "building"
+                else:
+                    if chat_id is not None or jid:
+                        with self._connect(self.chat_db_path) as conn:
                             chat_row = self._resolve_chat_row(conn, chat_id=chat_id, jid=jid)
                             resolved_chat_id = int(chat_row["Z_PK"])
-                    index_info = index.ensure_fresh(self.chat_db_path)
+                    # Pick up messages that arrived since the last background refresh.
+                    index.sync(self.chat_db_path, max_batches=2, blocking=False)
                     fts_ids = index.search_ids(
                         query.strip(),
                         exact_phrase=exact_phrase,
+                        sort=sort_norm,
                         chat_id=resolved_chat_id,
                         after_apple=after_apple,
                         before_apple=before_apple,
@@ -1561,13 +1551,13 @@ class WhatsAppRepository:
                         limit=limit + 1,
                         offset=offset,
                     )
-                    if fts_ids is not None:
-                        used_mode = "fts"
-                except Exception:
-                    fts_ids = None
-                    index_info = None
+            except ValueError:
+                raise
+            except Exception:
+                logger.warning("FTS search failed; falling back to LIKE", exc_info=True)
+                fts_ids = None
 
-        if used_mode == "fts" and fts_ids is not None:
+        if fts_ids is not None:
             has_more = len(fts_ids) > limit
             id_page = fts_ids[:limit]
             rows_by_id: dict[int, sqlite3.Row] = {}
@@ -1583,18 +1573,16 @@ class WhatsAppRepository:
                     ).fetchall()
                     rows_by_id = {int(r["Z_PK"]): r for r in fetched}
             rows = [rows_by_id[i] for i in id_page if i in rows_by_id]
-            result: dict[str, Any] = {
+            return {
                 "query": query,
-                "mode": used_mode,
+                "mode": "fts",
+                "sort": sort_norm,
                 "limit": limit,
                 "offset": offset,
                 "has_more": has_more,
                 "count": len(rows),
                 "messages": [self._format_message(r, include_chat=True) for r in rows],
             }
-            if index_info and index_info.get("indexed"):
-                result["index_synced"] = index_info["indexed"]
-            return result
 
         # LIKE path (explicit, or FTS unavailable / sender filter needs join logic)
         with self._connect(self.chat_db_path) as conn:
@@ -1646,54 +1634,18 @@ class WhatsAppRepository:
         has_more = len(rows) > limit
         rows = rows[:limit]
 
-        return {
+        result = {
             "query": query,
             "mode": "like",
+            "sort": "recent",
             "limit": limit,
             "offset": offset,
             "has_more": has_more,
             "count": len(rows),
             "messages": [self._format_message(r, include_chat=True) for r in rows],
         }
-
-    def deep_search(
-        self,
-        *,
-        query: str,
-        chat_id: int | None = None,
-        jid: str | None = None,
-        sender: str | None = None,
-        after: str | None = None,
-        before: str | None = None,
-        message_type: str | None = None,
-        starred_only: bool = False,
-        limit: int = 30,
-        offset: int = 0,
-    ) -> dict[str, Any]:
-        """Exhaustive substring search (SQL LIKE) when FTS tokenizes poorly.
-
-        Matches ``query`` as one contiguous substring in message text or media title —
-        useful for partial company names, codes, or fragments FTS may miss.
-        """
-        q = (query or "").strip()
-        if not q:
-            raise ValueError("deep_search requires a non-empty query.")
-
-        result = self.search_messages(
-            query=q,
-            chat_id=chat_id,
-            jid=jid,
-            sender=sender,
-            after=after,
-            before=before,
-            message_type=message_type,
-            starred_only=starred_only,
-            exact_phrase=True,
-            mode="like",
-            limit=limit,
-            offset=offset,
-        )
-        result["mode"] = "deep"
+        if index_status:
+            result["index_status"] = index_status
         return result
 
     def get_message_context(
@@ -2062,8 +2014,14 @@ class WhatsAppRepository:
         allow_thumbnail_fallback: bool = True,
         max_bytes: int = DEFAULT_MAX_MEDIA_BYTES,
         hard_max_bytes: int = HARD_MAX_MEDIA_BYTES,
+        read_data: bool = True,
     ) -> MediaAttachment:
-        """Read a locally stored WhatsApp media attachment or thumbnail for a message_id."""
+        """Read a locally stored WhatsApp media attachment or thumbnail for a message_id.
+
+        With ``read_data=False`` the file is located but not read: status is ``ok`` with
+        ``local_path`` set and ``data`` None (for HTTP streaming). Inline items such as
+        shared contact cards still come back with ``data``.
+        """
         self._ensure_contact_cache()
         effective_max = max(1024, min(int(max_bytes), int(hard_max_bytes)))
 
@@ -2199,6 +2157,18 @@ class WhatsAppRepository:
 
         size_bytes = stat.st_size
         mime_type = _detect_mime_type(target_path, header)
+
+        if not read_data:
+            return MediaAttachment(
+                **base_kwargs,
+                status="ok",
+                mime_type=mime_type,
+                filename=target_path.name,
+                local_path=str(target_path),
+                size_bytes=size_bytes,
+                is_thumbnail=is_thumbnail,
+                note=note,
+            )
 
         if size_bytes > effective_max:
             hints: list[str] = []
