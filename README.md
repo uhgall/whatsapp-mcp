@@ -23,6 +23,7 @@ Built on the official MCP Python SDK (`mcp` v2), it supports both local **`stdio
 
 - **macOS** with **WhatsApp Desktop** installed and synced (`~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite`, or WhatsApp Business `group.net.whatsapp.WhatsAppSMB.shared`)
 - **Python 3.11+** and **[`uv`](https://docs.astral.sh/uv/)**
+- **Your own [Cloudflare](https://dash.cloudflare.com/) account** (for remote/cloud agents): a zone you control plus a named Cloudflare Tunnel. Connector tokens stay in gitignored `local/.env` — this repo never ships shared tunnel credentials.
 - **Full Disk Access** granted to whichever app launches the server (Terminal, Cursor, Claude Desktop, etc.) in *System Settings → Privacy & Security → Full Disk Access*. For the background services, `install.sh` uses a uv-managed Python (not Homebrew's, whose path changes on every `brew upgrade` and silently drops the permission) and prints the interpreter path to add.
 
 ---
@@ -37,18 +38,26 @@ cd whatsapp-mcp
 ./install.sh
 ```
 
-`./install.sh` walks you through everything automatically (safe to re-run anytime):
-1. Checks/installs `uv` and `ngrok` (and prompts for your ngrok authtoken if missing).
+`./install.sh` walks you through everything automatically (safe to re-run anytime). **Bring your own Cloudflare account** — tunnel tokens, hostnames, and passphrases stay in gitignored `local/` and are never part of this repo.
+
+1. Checks/installs `uv` and `cloudflared`.
 2. Runs `uv sync` and verifies Full Disk Access to WhatsApp's `ChatStorage.sqlite`.
-3. Creates `local/.env` (`0600`) with your chosen (or auto-generated) OAuth passphrase and optional static ngrok domain.
-4. Installs and starts a persistent macOS `launchd` LaunchAgent (`~/Library/LaunchAgents/com.whatsapp-mcp.remote.plist`) so `whatsapp-mcp` + `ngrok` stay up indefinitely with auto-start on login and auto-restart on crash.
+3. Prompts for your Cloudflare Tunnel connector token, public hostname, and OAuth passphrase; writes `local/.env` (`0600`).
+4. Installs and starts a persistent macOS `launchd` LaunchAgent (`~/Library/LaunchAgents/com.whatsapp-mcp.remote.plist`) so `whatsapp-mcp` + `cloudflared` stay up indefinitely with auto-start on login and auto-restart on crash.
+
+**Create the Cloudflare Tunnel first** (in *your* Cloudflare Zero Trust dashboard):
+
+1. Open [Cloudflare Zero Trust](https://one.dash.cloudflare.com/) → **Networks** → **Tunnels** → **Create a tunnel** (cloudflared / remotely managed).
+2. Copy the **connector token** shown in the install step.
+3. Add a **public hostname** on a domain you control (e.g. `wa.example.com`) with service `http://127.0.0.1:8765`.
+4. Paste the token and hostname when `./install.sh` asks (or put them in `local/.env` yourself).
 
 Manage the background service anytime:
 
 ```bash
 ./install.sh --status      # Check LaunchAgent, local/public health, and live URLs
 ./install.sh --restart     # Restart after git pull or config edits
-./install.sh --reconfigure # Update local/.env passphrase, domain, or port
+./install.sh --reconfigure # Update local/.env passphrase, tunnel, or port
 ./install.sh --uninstall   # Stop and remove the LaunchAgent (keeps local/ data)
 ```
 
@@ -59,7 +68,7 @@ uv run whatsapp-mcp --backup-chat-db
 # uv run whatsapp-mcp --backup-chat-db --backup-force   # allow smaller sources
 ```
 
-> **Multiple Macs / multiple WhatsApp accounts:** Clone the repo on each Mac and run `./install.sh`. Use a distinct ngrok static domain (or separate ngrok account) per Mac so their tunnels don't collide. All secrets, OAuth state, and audit logs stay isolated in each machine's gitignored `local/` directory.
+> **Multiple Macs / multiple WhatsApp accounts:** Clone the repo on each Mac and run `./install.sh`. Use a distinct Cloudflare Tunnel (and hostname) per Mac. All secrets, OAuth state, and audit logs stay isolated in each machine's gitignored `local/` directory.
 
 ### Manual Install
 
@@ -88,52 +97,62 @@ Add to your MCP client configuration (Cursor `.cursor/mcp.json`, Claude Desktop 
 }
 ```
 
-### Option 2: Cloud AI Agents (ChatGPT, Claude.ai, Muse, etc.) with OAuth 2.1 + ngrok
+### Option 2: Cloud AI Agents (ChatGPT, Claude.ai, Muse, etc.) with OAuth 2.1 + Cloudflare Tunnel
 
-All personal configuration, OAuth state, and logs live in `local/`, which is gitignored.
+All personal configuration, OAuth state, tunnel tokens, and logs live in `local/`, which is gitignored. Friends cloning this repo must use **their own** Cloudflare account and hostname.
 
-1. **Create `local/.env`** (minimum 8-character passphrase):
+1. **Create `local/.env`** (after creating a named Cloudflare Tunnel as above):
    ```bash
    mkdir -p local && chmod 700 local
    cat > local/.env <<'EOF'
-   # Optional: pin your free static ngrok domain from https://dashboard.ngrok.com/domains
-   # WHATSAPP_MCP_PUBLIC_URL=https://your-domain.ngrok-free.dev
+   WHATSAPP_MCP_TUNNEL=cloudflare
+   WHATSAPP_MCP_PUBLIC_URL=https://wa.example.com
+   CLOUDFLARE_TUNNEL_TOKEN=eyJ...your-connector-token...
    WHATSAPP_MCP_OAUTH_PASSWORD=choose-a-strong-passphrase
    WHATSAPP_MCP_PORT=8765
    EOF
    chmod 600 local/.env
    ```
 
-2. **Start both `whatsapp-mcp` and `ngrok` with one command:**
+2. **Start both `whatsapp-mcp` and `cloudflared` with one command:**
    ```bash
    ./start-remote.sh
    ```
-   The script starts `ngrok`, detects your live HTTPS URL (or binds your pinned `WHATSAPP_MCP_PUBLIC_URL`), starts `whatsapp-mcp` in Streamable HTTP mode with OAuth 2.1 enabled, and prints your MCP URL:
+   The script runs your Cloudflare Tunnel with the token from `local/.env`, starts `whatsapp-mcp` in Streamable HTTP mode with OAuth 2.1 enabled, and prints your MCP URL:
    ```text
-   https://your-domain.ngrok-free.dev/mcp
+   https://wa.example.com/mcp
    ```
-   Press `Ctrl-C` to stop both cleanly.
+   Press `Ctrl-C` to stop both cleanly. Prefer `./install.sh` for a LaunchAgent that keeps this running across reboots.
 
-3. **Connect your cloud AI client:**
-   - **URL:** `https://your-domain.ngrok-free.dev/mcp`
-   - **Authentication:** Select **OAuth** (leave Client ID & Secret blank—Dynamic Client Registration handles them automatically).
-   - When your browser opens the approval page on your Mac, verify the client name/callback host, enter your `WHATSAPP_MCP_OAUTH_PASSWORD`, and click **Approve**.
+3. **Connect your cloud AI client** (copy from the local dashboard — UIs are not on the tunnel):
+   - Open **http://127.0.0.1:8765/** on the Mac.
+   - Copy **MCP name**, **MCP URL**, and **OAuth passphrase** from the “Connect a cloud agent” panel.
+   - In the client: paste the URL, select **OAuth** (leave Client ID & Secret blank — Dynamic Client Registration handles them), then approve in the browser with your passphrase.
+
+   Suggested values:
+
+   | Field | Value |
+   | :--- | :--- |
+   | **MCP name** | `whatsapp` (any label is fine) |
+   | **MCP URL** | `https://wa.example.com/mcp` |
+   | **Auth** | OAuth (no client secret) |
+   | **OAuth passphrase** | your `WHATSAPP_MCP_OAUTH_PASSWORD` |
 
    Connected clients receive rotating refresh tokens (persisted as SHA-256 hashes in `local/oauth_state.sqlite`), so they stay logged in across restarts.
 
-#### Using Cloudflare Tunnel or Tailscale Funnel instead of ngrok
+#### Using ngrok or Tailscale Funnel instead
 
-Run `whatsapp-mcp` directly and point your preferred tunnel at `http://127.0.0.1:8765`:
+Set `WHATSAPP_MCP_TUNNEL=ngrok` in `local/.env` (and install `ngrok`) to use ngrok instead of Cloudflare. Or set `WHATSAPP_MCP_TUNNEL=none` and run your own tunnel pointing at `http://127.0.0.1:8765`:
 
 ```bash
-export WHATSAPP_MCP_PUBLIC_URL="https://whatsapp-mcp.yourdomain.com"
+# Tailscale Funnel example
+export WHATSAPP_MCP_TUNNEL=none
+export WHATSAPP_MCP_PUBLIC_URL="https://<machine>.<tailnet>.ts.net"
 export WHATSAPP_MCP_OAUTH_PASSWORD="choose-a-strong-passphrase"
 uv run whatsapp-mcp --transport streamable-http --host 127.0.0.1 --port 8765
+# in another terminal:
+tailscale funnel --bg 8765
 ```
-
-Then expose port `8765` with either:
-- **Cloudflare Tunnel:** `cloudflared tunnel --url http://127.0.0.1:8765` (or a Named Tunnel on your own domain)
-- **Tailscale Funnel:** `tailscale funnel --bg 8765` (uses `https://<machine>.<tailnet>.ts.net`)
 
 ### Option 3: Static Bearer Token Mode (for API / Header-Capable Clients)
 
@@ -208,7 +227,8 @@ CLI flags override environment variables (automatically loaded from `local/.env`
 
 - **Read-only database access:** Every SQLite connection opens with `file:...?mode=ro` and executes `PRAGMA query_only = ON`.
 - **Local copies:** The search index, audit log, OAuth state, media key and backups are `0600` files in `0700` directories. The search index contains message text.
-- **Viewer pages:** `/browse` and `/logs` use a strict Content-Security-Policy (`script-src 'self'`, UI code served from `/static/`). Attachments that a browser could execute (HTML, SVG, …) are always served as downloads.
+- **Viewer pages are localhost-only:** `/`, `/browse`, `/logs`, and `/static/*` are not published on the public tunnel (Cloudflare path rules + app middleware). Use `http://127.0.0.1:8765/` on the Mac to copy MCP name / URL / passphrase. The tunnel exposes MCP, OAuth, `/media/`, and `/health` only. Attachments that a browser could execute (HTML, SVG, …) are always served as downloads.
+- **No shared tunnel secrets in git:** Cloudflare connector tokens, hostnames, and passphrases belong in `local/.env` on each Mac.
 - **OAuth 2.1 hardening:** PKCE (`S256`) enforced on all auth code exchanges, single-use authorization codes, rotating refresh tokens, RFC 8707 resource audience validation, CSRF-protected approval form with `SameSite=Lax` + `HttpOnly` cookie, brute-force lockout (5 failed attempts / 5 minutes), and SHA-256 hashed token storage (`0600` file permissions).
 - **Instant revocation:** Run `uv run whatsapp-mcp --oauth-reset` (or delete `local/oauth_state.sqlite`) to immediately invalidate all connected cloud clients.
 - **Privacy note:** Messages retrieved by a cloud AI agent are sent to that provider's servers as tool output. Only connect providers you trust with your chat history.
@@ -236,7 +256,7 @@ whatsapp-mcp/
 │   ├── audit.py       # Persistent SQLite audit logger, media gallery & agent resolver
 │   ├── audit_ui.py    # Activity Log Viewer routes (/logs), sign-in & JSON API
 │   ├── browse_ui.py   # Thread browser routes (/browse) running the real MCP tools
-│   ├── home_ui.py     # Landing page (/)
+│   ├── home_ui.py     # Landing page (/) with copyable cloud-agent connection fields
 │   ├── search_index.py # FTS5 sidecar index (background sync + reconcile)
 │   ├── ui_assets.py   # Loads pages and serves /static/*
 │   ├── static/        # HTML, CSS and JS for /, /browse, /logs and sign-in
@@ -245,7 +265,7 @@ whatsapp-mcp/
 ├── tests/
 │   └── test_whatsapp_mcp.py
 ├── install.sh         # Automated macOS installer & launchd service manager
-├── start-remote.sh    # One-command ngrok + OAuth HTTP launcher
+├── start-remote.sh    # One-command Cloudflare Tunnel (default) + OAuth HTTP launcher
 ├── pyproject.toml
-└── local/             # Gitignored personal config, OAuth state DB, audit DB, and logs
+└── local/             # Gitignored personal config, tunnel token, OAuth state, audit DB, logs
 ```

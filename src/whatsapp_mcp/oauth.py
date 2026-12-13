@@ -96,7 +96,9 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
 
         parsed = urlparse(public_url.strip())
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"Invalid public_url '{public_url}'. Expected e.g. 'https://my-domain.ngrok-free.app'.")
+            raise ValueError(
+                f"Invalid public_url '{public_url}'. Expected e.g. 'https://wa.example.com'."
+            )
 
         self.issuer_url = _normalize_url(public_url.strip())
         norm_mcp_path = mcp_path if mcp_path.startswith("/") else f"/{mcp_path}"
@@ -181,6 +183,11 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             conn.execute("DELETE FROM oauth_access_tokens")
             conn.execute("DELETE FROM oauth_refresh_tokens")
             conn.execute("DELETE FROM oauth_clients")
+
+    @property
+    def passphrase(self) -> str:
+        """Configured OAuth approval passphrase (for the auth-gated home dashboard only)."""
+        return self._password
 
     def verify_password(self, candidate: str) -> bool:
         """Constant-time check against the configured server passphrase."""

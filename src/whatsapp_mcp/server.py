@@ -40,7 +40,13 @@ from whatsapp_mcp.audit import (
     resolve_http_media_agent,
     serialize_and_summarize_response,
 )
-from whatsapp_mcp.audit_ui import ViewerAuthGuard, is_viewer_path, register_audit_routes
+from whatsapp_mcp.audit_ui import (
+    ViewerAuthGuard,
+    is_direct_localhost_scope,
+    is_human_ui_path,
+    is_viewer_path,
+    register_audit_routes,
+)
 from whatsapp_mcp.browse_ui import register_browse_routes
 from whatsapp_mcp.home_ui import register_home_route
 from whatsapp_mcp.db import (
@@ -79,10 +85,25 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
 )
 
 
+class LocalhostOnlyUIMiddleware:
+    """Block human UIs (/ · /browse · /logs · /static) on the public tunnel; localhost only."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "http" and is_human_ui_path(scope.get("path", "")):
+            if not is_direct_localhost_scope(scope):
+                response = Response("Not Found", status_code=404, media_type="text/plain")
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 class BearerAuthMiddleware:
     """Pure ASGI middleware enforcing Bearer token / X-API-Key authentication for HTTP transports."""
 
-    def __init__(self, app: ASGIApp, api_key: str, *, public_paths: tuple[str, ...] = ("/", "/health")) -> None:
+    def __init__(self, app: ASGIApp, api_key: str, *, public_paths: tuple[str, ...] = ("/health",)) -> None:
         self.app = app
         self._api_key = api_key
         self._public_paths = set(public_paths)
@@ -94,9 +115,7 @@ class BearerAuthMiddleware:
 
         path = scope.get("path", "")
         method = scope.get("method", "").upper()
-        # Viewer routes (/logs, /api/logs*) enforce their own localhost/cookie/Bearer auth guard.
-        # Signed media routes (/media/*) enforce their own HMAC-SHA256 signature verification.
-        # /static/* is UI CSS/JS only (no data).
+        # Human UIs are localhost-only (LocalhostOnlyUIMiddleware). Signed /media/* uses HMAC.
         if (
             path in self._public_paths
             or is_viewer_path(path)
@@ -344,7 +363,6 @@ def create_server(
             return JSONResponse({"status": "error", "detail": "ChatStorage.sqlite not found"}, status_code=503)
         return JSONResponse({"status": "ok"})
 
-    register_home_route(mcp)
     mcp.custom_route("/static/{name}", methods=["GET"])(static_asset)
 
     if oauth_provider is not None:
@@ -603,6 +621,7 @@ def create_server(
             secret_verifier=secret_verifier,
         )
         register_browse_routes(mcp, repo, guard=mcp._viewer_guard)
+        register_home_route(mcp, guard=mcp._viewer_guard, oauth_provider=oauth_provider)
     else:
         # Browse UI still useful without audit log (localhost-only when no verifier).
         browse_guard = ViewerAuthGuard(secret_verifier=None, allow_remote=False)
@@ -613,6 +632,7 @@ def create_server(
         if oauth_provider is not None:
             browse_guard.add_secret_verifier(oauth_provider.verify_password)
         register_browse_routes(mcp, repo, guard=browse_guard)
+        register_home_route(mcp, guard=browse_guard, oauth_provider=oauth_provider)
         mcp._viewer_guard = browse_guard
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -1141,5 +1161,8 @@ def build_http_app(
 
     if api_key and mcp.settings.auth is None:
         app = BearerAuthMiddleware(app, api_key=api_key)
+
+    # Outermost: never expose human dashboards via Cloudflare / ngrok / any reverse proxy.
+    app = LocalhostOnlyUIMiddleware(app)
 
     return app

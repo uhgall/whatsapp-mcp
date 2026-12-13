@@ -57,7 +57,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--public-url",
         default=os.environ.get("WHATSAPP_MCP_PUBLIC_URL"),
-        help="Public HTTPS base URL (e.g. 'https://your-domain.ngrok-free.app'). Required for built-in OAuth 2.1.",
+        help="Public HTTPS base URL (e.g. 'https://wa.example.com'). Required for built-in OAuth 2.1.",
     )
     parser.add_argument(
         "--oauth-password",

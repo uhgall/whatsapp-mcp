@@ -1502,32 +1502,14 @@ def test_audit_viewer_remote_auth_and_oauth_agent_attribution(
         )
         assert call.status_code == 200
 
-        # 3. Remote access to /logs without login redirects to /logs/login; /api/logs returns 401
-        r_unauth = client.get("/logs", headers=remote_headers, follow_redirects=False)
-        assert r_unauth.status_code == 302
-        assert r_unauth.headers["location"] == "/logs/login"
-        assert client.get("/api/logs", headers=remote_headers).status_code == 401
+        # 3. Human UIs are localhost-only — not published on the public tunnel
+        assert client.get("/logs", headers=remote_headers).status_code == 404
+        assert client.get("/api/logs", headers=remote_headers).status_code == 404
+        assert client.get("/", headers=remote_headers).status_code == 404
+        assert client.get("/browse", headers=remote_headers).status_code == 404
 
-        # 4. Wrong passphrase rejected, correct passphrase sets session cookie
-        bad_login = client.post(
-            "/logs/login",
-            data={"password": "wrong-password"},
-            headers=remote_headers,
-            follow_redirects=False,
-        )
-        assert bad_login.status_code == 401
-
-        good_login = client.post(
-            "/logs/login",
-            data={"password": password},
-            headers=remote_headers,
-            follow_redirects=False,
-        )
-        assert good_login.status_code == 302
-        assert good_login.headers["location"] == "/logs"
-
-        # 5. Authenticated remote viewer sees ChatGPT identified via OAuth!
-        stats = client.get("/api/logs/stats", headers=remote_headers).json()
+        # 4. Localhost activity log still sees ChatGPT identified via OAuth
+        stats = client.get("/api/logs/stats", headers={"Host": "127.0.0.1:8765"}).json()
         assert stats["overview"]["total_calls"] == 1
         assert stats["agents"][0]["agent_name"] == "ChatGPT"
         assert stats["agents"][0]["agent_source"] == "oauth"
@@ -1543,6 +1525,10 @@ def test_browse_ui_tools(sample_whatsapp_dir: Path) -> None:
         assert home.status_code == 200
         assert 'href="/browse"' in home.text
         assert 'href="/logs"' in home.text
+        assert "Connect a cloud agent" in home.text
+        assert '<script src="/static/home.js"></script>' in home.text
+        assert "WHATSAPP_MCP_PUBLIC_URL" in home.text
+        assert "<!--" not in home.text.split("<body", 1)[1]
 
         page = client.get("/browse", headers={"Host": "127.0.0.1:8765"})
         assert page.status_code == 200
@@ -1658,12 +1644,12 @@ def test_standalone_viewer_localhost_only(sample_whatsapp_dir: Path, tmp_path: P
         assert r.status_code == 200
         assert "WhatsApp MCP · Activity Log" in r.text
 
-        # Proxy/remote rejected with 403
+        # Proxy/remote rejected (human UIs are localhost-only)
         r_remote = client.get(
             "/logs",
             headers={"Host": "evil.example.com", "X-Forwarded-For": "203.0.113.1"},
         )
-        assert r_remote.status_code == 403
+        assert r_remote.status_code == 404
 
         # Without an MCP server to run tools through, /browse is not mounted.
         assert client.get("/browse", headers={"Host": "127.0.0.1:8765"}).status_code == 404
@@ -1688,45 +1674,54 @@ def test_standalone_viewer_browse_runs_audited_tools(sample_whatsapp_dir: Path, 
     assert audit.list_events(agent_id="viewer:browse")["total"] == 1
 
 
-def test_browse_remote_requires_login(sample_whatsapp_dir: Path) -> None:
+def test_home_dashboard_cloud_agent_copy_fields(sample_whatsapp_dir: Path, tmp_path: Path) -> None:
+    public_url = "https://wa.example.com"
+    password = "dashboard-passphrase-ok"
+    provider = LocalOAuthProvider(
+        public_url=public_url,
+        password=password,
+        state_db_path=tmp_path / "home_oauth.sqlite",
+    )
+    mcp, _ = create_server(db_dir=sample_whatsapp_dir, oauth_provider=provider)
+    app = build_http_app(mcp, public_url=public_url)
+    remote = {"Host": "wa.example.com", "X-Forwarded-For": "203.0.113.9"}
+
+    with TestClient(app, client=("127.0.0.1", 55555)) as client:
+        local = client.get("/", headers={"Host": "127.0.0.1:8765"})
+        assert local.status_code == 200
+        assert "Connect a cloud agent" in local.text
+        assert 'data-copy="whatsapp"' in local.text
+        assert 'data-copy="https://wa.example.com/mcp"' in local.text
+        assert f'data-copy="{password}"' in local.text
+        assert "Copy" in local.text
+
+        # Public tunnel must not expose the human dashboard (copy fields stay on localhost).
+        assert client.get("/", headers=remote).status_code == 404
+        assert client.get("/logs", headers=remote).status_code == 404
+        assert client.get("/browse", headers=remote).status_code == 404
+        assert client.get("/static/home.js", headers=remote).status_code == 404
+
+
+def test_human_ui_not_published_on_tunnel(sample_whatsapp_dir: Path) -> None:
     mcp, _ = create_server(db_dir=sample_whatsapp_dir, viewer_api_key="correct-horse-battery")
     app = build_http_app(mcp, api_key=None, public_url=None)
     remote = {"Host": "tunnel.example.com", "X-Forwarded-For": "203.0.113.9"}
+    local = {"Host": "127.0.0.1:8765"}
 
     with TestClient(app, client=("127.0.0.1", 55555)) as client:
-        page = client.get("/browse", headers=remote, follow_redirects=False)
-        assert page.status_code == 302
-        assert page.headers["location"] == "/logs/login?next=/browse"
+        assert client.get("/", headers=local).status_code == 200
+        assert client.get("/browse", headers=local).status_code == 200
+        assert client.get("/logs", headers=local).status_code == 200
+
+        for path in ("/", "/browse", "/logs", "/logs/login", "/api/browse/catalog", "/api/logs", "/static/home.js"):
+            assert client.get(path, headers=remote).status_code == 404
+
         api = client.post(
             "/api/browse/tool",
             headers={**remote, "X-Requested-With": "whatsapp-mcp-viewer"},
             json={"name": "list_chats", "arguments": {}},
         )
-        assert api.status_code == 401
-        assert client.get("/api/browse/media/102", headers=remote).status_code == 401
-
-        login = client.get("/logs/login?next=/browse", headers=remote)
-        assert login.status_code == 200 and "Sign in" in login.text
-        bad = client.post("/logs/login", headers=remote, data={"password": "<b>nope</b>", "next": "/browse"})
-        assert bad.status_code == 401 and "Incorrect passphrase" in bad.text and "<b>nope" not in bad.text
-        ok = client.post(
-            "/logs/login",
-            headers=remote,
-            data={"password": "correct-horse-battery", "next": "/browse"},
-            follow_redirects=False,
-        )
-        assert ok.status_code == 302 and ok.headers["location"] == "/browse"
-        authed = client.post(
-            "/api/browse/tool",
-            headers={**remote, "X-Requested-With": "whatsapp-mcp-viewer"},
-            json={"name": "list_chats", "arguments": {"limit": 5}},
-        )
-        assert authed.status_code == 200
-        assert "Sign out" in client.get("/browse", headers=remote).text
-
-    events = mcp.audit_logger.list_events(agent_id="viewer:browse-remote")["events"]
-    assert [e["action"] for e in events] == ["list_chats"]
-    assert events[0]["agent_name"] == "Browse UI (remote)"
+        assert api.status_code == 404
 
 
 def _make_synthetic_png(width: int, height: int, *, noisy: bool = False) -> bytes:

@@ -43,7 +43,7 @@ One Python process reads WhatsApp Desktop’s SQLite **live, read-only**, and ex
                     └─────────────────────────────────────────┘
 
   Side paths (LaunchAgents):
-    start-remote.sh → ngrok tunnel + HTTP server
+    start-remote.sh → Cloudflare Tunnel (default) + HTTP server
     weekly ChatStorage backup → local/backups/ (size-gated, keep 3)
 ```
 
@@ -57,7 +57,7 @@ One Python process reads WhatsApp Desktop’s SQLite **live, read-only**, and ex
 | **MCP surface** | Tools + handshake instructions. Stdio for local hosts; Streamable HTTP for cloud. |
 | **HTTP extras** | OAuth 2.1 approval, signed content-addressed `/media/` URLs (streamed from disk with Range support), audit log, `/` · `/browse` · `/logs`. |
 | **Human UIs** | Plain HTML/CSS/JS in `src/whatsapp_mcp/static/`, served at `/static/*` and loaded by `ui_assets.py`. `/browse` runs tools through the MCP server (`call_tool_as`), so its calls are audited like agents'. |
-| **Ops** | `install.sh` + LaunchAgents; remote via ngrok; backups without touching WhatsApp. |
+| **Ops** | `install.sh` + LaunchAgents; remote via Cloudflare Tunnel (BYO account/token in `local/`); backups without touching WhatsApp. |
 
 ## Design constraints
 

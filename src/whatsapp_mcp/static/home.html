@@ -8,10 +8,13 @@
   <link rel="stylesheet" href="/static/home.css" />
 </head>
 <body class="centered">
-  <div class="panel-card">
-    <div class="badge">WhatsApp MCP · read-only</div>
+  <div class="panel-card home-card">
+    <div class="top-row">
+      <div class="badge">WhatsApp MCP · read-only</div>
+      <!--LOGOUT-->
+    </div>
     <h1>Local WhatsApp for agents</h1>
-    <p>Pick a human UI, or point an MCP client at <code>/mcp</code>.</p>
+    <p>Pick a human UI, or point a cloud MCP client at your tunnel URL.</p>
     <div class="links">
       <a class="item" href="/browse">
         <strong>Browse</strong>
@@ -26,7 +29,9 @@
         <span>JSON status check for monitoring.</span>
       </a>
     </div>
-    <div class="foot">MCP endpoint: <code>/mcp</code> · localhost needs no login; remote UIs use your passphrase</div>
+    <!--SETUP-->
+    <div class="foot">MCP endpoint: <code>/mcp</code> · this dashboard is localhost-only; the public tunnel publishes MCP / OAuth / media only</div>
   </div>
+  <script src="/static/home.js"></script>
 </body>
 </html>

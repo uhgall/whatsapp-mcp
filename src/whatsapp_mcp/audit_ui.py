@@ -72,9 +72,27 @@ def is_viewer_path(path: str) -> bool:
     )
 
 
+def is_human_ui_path(path: str) -> bool:
+    """Home / Browse / Logs / static UI assets — localhost only; not published on the tunnel."""
+    if path == "/" or path == "":
+        return True
+    if path.startswith("/static/"):
+        return True
+    return is_viewer_path(path)
+
+
+def _host_only(host_header: str) -> str:
+    host_header = host_header.strip().lower()
+    if not host_header:
+        return ""
+    if host_header.startswith("["):
+        return host_header.split("]", 1)[0] + "]"
+    return host_header.split(":", 1)[0]
+
+
 def _is_direct_localhost(request: Request) -> bool:
     """Return True only when the request comes directly from loopback without a reverse proxy."""
-    # Any reverse-proxy forwarding header means traffic came via ngrok / Cloudflare / proxy.
+    # Any reverse-proxy forwarding header means traffic came via Cloudflare / ngrok / proxy.
     for hdr in ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip"):
         if request.headers.get(hdr):
             return False
@@ -83,43 +101,48 @@ def _is_direct_localhost(request: Request) -> bool:
     if client_host not in {"127.0.0.1", "::1"}:
         return False
 
-    host_header = (request.headers.get("host") or "").strip().lower()
-    if not host_header:
+    return _host_only(request.headers.get("host") or "") in {"127.0.0.1", "localhost", "[::1]"}
+
+
+def is_direct_localhost_scope(scope: dict[str, Any]) -> bool:
+    """ASGI equivalent of ``_is_direct_localhost`` for middleware."""
+    headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+    for hdr in ("x-forwarded-for", "forwarded", "cf-connecting-ip", "x-real-ip"):
+        if headers.get(hdr):
+            return False
+    client = scope.get("client")
+    client_host = client[0] if client else ""
+    if client_host not in {"127.0.0.1", "::1"}:
         return False
-    # Strip optional port (handling IPv6 [::1]:8765)
-    if host_header.startswith("["):
-        host_only = host_header.split("]", 1)[0] + "]"
-    else:
-        host_only = host_header.split(":", 1)[0]
-    return host_only in {"127.0.0.1", "localhost", "[::1]"}
+    return _host_only(headers.get("host") or "") in {"127.0.0.1", "localhost", "[::1]"}
 
 
 class ViewerAuthGuard:
-    """Allows frictionless direct localhost access while protecting remote tunnel access."""
+    """Human UIs are localhost-only. Remote tunnel traffic never gets / · /browse · /logs."""
 
     def __init__(
         self,
         *,
         secret_verifier: Callable[[str], bool] | None = None,
-        allow_remote: bool = True,
+        allow_remote: bool = False,
     ) -> None:
         self._verify_secret = secret_verifier
-        self._allow_remote = allow_remote and secret_verifier is not None
+        # Human dashboards stay on the Mac; the public tunnel only publishes MCP/OAuth/media.
+        self._allow_remote = False
         self._signing_key = secrets.token_bytes(32)
         self._failed_attempts: list[float] = []
 
     def add_secret_verifier(self, verifier: Callable[[str], bool]) -> None:
-        """Register an additional secret verifier (e.g. static API key configured on build_http_app)."""
+        """Register an additional secret verifier (kept for passphrase checks / future use)."""
         prev = self._verify_secret
         if prev is None:
             self._verify_secret = verifier
         else:
             self._verify_secret = lambda s: prev(s) or verifier(s)
-        self._allow_remote = True
 
     @property
     def can_login_remotely(self) -> bool:
-        return self._allow_remote
+        return False
 
     def _sign_session(self, expires_at: int) -> str:
         payload = f"viewer:{expires_at}"
@@ -150,16 +173,10 @@ class ViewerAuthGuard:
         return bool(token and self._verify_secret(token))
 
     def is_authorized(self, request: Request) -> tuple[bool, bool]:
-        """Return (authorized, is_remote_session)."""
+        """Return (authorized, is_remote_session). Remote is never authorized for human UIs."""
         if _is_direct_localhost(request):
             return True, False
-        if not self._allow_remote:
-            return False, False
-        if self._verify_session_cookie(request.cookies.get(VIEWER_COOKIE_NAME)):
-            return True, True
-        if self._verify_bearer(request):
-            return True, True
-        return False, False
+        return False, True
 
     def is_locked_out(self) -> bool:
         now = time.time()
@@ -236,18 +253,10 @@ def _build_viewer_handlers(
     """Create Starlette route handler callables for the HTML viewer and JSON API."""
 
     def _unauthorized(request: Request, *, is_html: bool) -> Response:
-        if not guard.can_login_remotely:
-            return JSONResponse(
-                {
-                    "error": "Forbidden",
-                    "detail": "Audit log viewer is restricted to localhost unless a server passphrase or API key is configured.",
-                },
-                status_code=403,
-                headers=VIEWER_API_HEADERS,
-            )
+        # Human UIs are not published on the public tunnel — only localhost.
         if is_html:
-            return RedirectResponse("/logs/login", status_code=302, headers=VIEWER_API_HEADERS)
-        return JSONResponse({"error": "Unauthorized"}, status_code=401, headers=VIEWER_API_HEADERS)
+            return HTMLResponse("Not Found", status_code=404, headers=VIEWER_HTML_HEADERS)
+        return JSONResponse({"error": "Not Found"}, status_code=404, headers=VIEWER_API_HEADERS)
 
     async def logs_page(request: Request) -> Response:
         ok, is_remote = guard.is_authorized(request)
@@ -259,31 +268,10 @@ def _build_viewer_handlers(
         )
 
     async def logs_login(request: Request) -> Response:
+        # Login is unused for remote (UIs are localhost-only); keep local convenience redirect.
         if _is_direct_localhost(request):
             return RedirectResponse("/logs", status_code=302, headers=VIEWER_API_HEADERS)
-        if not guard.can_login_remotely:
-            return _unauthorized(request, is_html=False)
-        if request.method == "GET":
-            return _render_login_html()
-
-        if guard.is_locked_out():
-            return _render_login_html(
-                error="Too many failed attempts. Please wait 5 minutes before trying again.",
-                status_code=429,
-            )
-
-        form = await request.form()
-        password = str(form.get("password", ""))
-        if not guard.check_password(password):
-            guard.record_failure()
-            return _render_login_html(error="Incorrect passphrase or API key.", status_code=401)
-
-        next_path = str(form.get("next", "/logs") or "/logs").strip()
-        if not next_path.startswith("/") or next_path.startswith("//") or "://" in next_path:
-            next_path = "/logs"
-        resp = RedirectResponse(next_path, status_code=302, headers=VIEWER_API_HEADERS)
-        guard.issue_cookie(resp, request)
-        return resp
+        return _unauthorized(request, is_html=True)
 
     async def logs_logout(_request: Request) -> Response:
         resp = RedirectResponse("/logs/login", status_code=302, headers=VIEWER_API_HEADERS)

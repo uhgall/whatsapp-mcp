@@ -94,9 +94,20 @@ except Exception:
 PY
 }
 
+resolve_public_url() {
+  local configured="${WHATSAPP_MCP_PUBLIC_URL:-}"
+  configured="${configured%/}"
+  if [[ -n "$configured" ]]; then
+    echo "$configured"
+    return
+  fi
+  get_live_ngrok_url
+}
+
 show_status() {
   load_env
   local port="${WHATSAPP_MCP_PORT:-8765}"
+  local tunnel_mode="${WHATSAPP_MCP_TUNNEL:-cloudflare}"
   info "LaunchAgent status (${LABEL})"
   if [[ -f "$PLIST_PATH" ]]; then
     ok "Plist installed: $PLIST_PATH"
@@ -127,22 +138,31 @@ show_status() {
 
   if curl -sf --max-time 3 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
     ok "Local health:  http://127.0.0.1:${port}/health (OK)"
-    ok "Activity Log:  http://127.0.0.1:${port}/logs"
+    ok "Dashboard:     http://127.0.0.1:${port}/ (localhost only)"
+    ok "Activity Log:  http://127.0.0.1:${port}/logs (localhost only)"
   else
     err "Local health:  http://127.0.0.1:${port}/health (not responding)"
   fi
 
+  echo "  Tunnel mode: ${tunnel_mode}"
+  if [[ -n "${CLOUDFLARE_TUNNEL_TOKEN:-}" ]]; then
+    ok "Cloudflare tunnel token is set in local/.env"
+  elif [[ "$tunnel_mode" == "cloudflare" || "$tunnel_mode" == "cf" ]]; then
+    warn "CLOUDFLARE_TUNNEL_TOKEN is not set in local/.env"
+  fi
+
   local pub_url
-  pub_url="$(get_live_ngrok_url)"
+  pub_url="$(resolve_public_url)"
   if [[ -n "$pub_url" ]]; then
     if curl -sf --max-time 6 "${pub_url}/health" >/dev/null 2>&1; then
       ok "Public MCP:    ${pub_url}/mcp (OK)"
-      ok "Remote Log:    ${pub_url}/logs"
+      ok "Public UI:     not published (/, /browse, /logs blocked on tunnel)"
     else
-      warn "ngrok tunnel active (${pub_url}) but /health did not return 200"
+      warn "Public URL configured (${pub_url}) but /health did not return 200"
+      warn "If using Cloudflare, confirm cloudflared is running and the hostname points at 127.0.0.1:${port}"
     fi
   else
-    warn "No active ngrok tunnel detected on 127.0.0.1:4040"
+    warn "No WHATSAPP_MCP_PUBLIC_URL configured (and no live ngrok URL detected)"
   fi
 
   local backup_dir="$LOCAL_DIR/backups/chatstorage"
@@ -156,6 +176,11 @@ show_status() {
     echo ""
     echo "${DIM}--- Last 10 lines of local/launchd.log ---${RESET}"
     tail -n 10 "$LOCAL_DIR/launchd.log" || true
+  fi
+  if [[ -f "$LOCAL_DIR/cloudflared.log" ]]; then
+    echo ""
+    echo "${DIM}--- Last 10 lines of local/cloudflared.log ---${RESET}"
+    tail -n 10 "$LOCAL_DIR/cloudflared.log" || true
   fi
   if [[ -f "$LOCAL_DIR/backup.log" ]]; then
     echo ""
@@ -213,8 +238,8 @@ echo "${BOLD}WhatsApp MCP — Automated macOS Setup${RESET}"
 echo "${DIM}Repo: ${ROOT_DIR}${RESET}"
 echo ""
 
-# 1. Check / install uv
-info "Step 1/5: Checking dependencies (uv, ngrok)"
+# 1. Check / install uv + cloudflared
+info "Step 1/5: Checking dependencies (uv, cloudflared)"
 if command -v uv >/dev/null 2>&1; then
   ok "uv found: $(command -v uv) ($(uv --version))"
 else
@@ -228,46 +253,25 @@ else
   ok "uv installed: $(command -v uv)"
 fi
 
-# Check / install ngrok
-if command -v ngrok >/dev/null 2>&1; then
-  ok "ngrok found: $(command -v ngrok)"
+# Check / install cloudflared (default tunnel)
+if command -v cloudflared >/dev/null 2>&1; then
+  ok "cloudflared found: $(command -v cloudflared)"
 else
   if command -v brew >/dev/null 2>&1; then
-    warn "ngrok not found — installing via Homebrew..."
-    brew install ngrok
-    ok "ngrok installed: $(command -v ngrok)"
+    warn "cloudflared not found — installing via Homebrew..."
+    brew install cloudflare/cloudflare/cloudflared 2>/dev/null || brew install cloudflared
+    ok "cloudflared installed: $(command -v cloudflared)"
   else
-    err "ngrok not found and Homebrew is not installed."
-    echo "    Install ngrok from https://ngrok.com/download (or install Homebrew first) and re-run ./install.sh."
+    err "cloudflared not found and Homebrew is not installed."
+    echo "    Install cloudflared from https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/"
+    echo "    (or install Homebrew first) and re-run ./install.sh."
     exit 1
   fi
 fi
 
-# Check ngrok authtoken
-NGROK_CONF=""
-for cand in "$HOME/Library/Application Support/ngrok/ngrok.yml" "$HOME/.config/ngrok/ngrok.yml" "$HOME/.ngrok2/ngrok.yml"; do
-  if [[ -f "$cand" ]] && grep -qE '^[[:space:]]*authtoken:' "$cand" 2>/dev/null; then
-    NGROK_CONF="$cand"
-    break
-  fi
-done
-
-if [[ -n "$NGROK_CONF" ]]; then
-  ok "ngrok authtoken configured ($NGROK_CONF)"
-else
-  warn "ngrok authtoken is not configured on this Mac."
-  echo "    Get your free token at: https://dashboard.ngrok.com/get-started/your-authtoken"
-  if [[ "$ASSUME_YES" -eq 1 ]]; then
-    err "Cannot prompt for ngrok authtoken in --yes mode. Run: ngrok config add-authtoken <TOKEN>"
-    exit 1
-  fi
-  read -r -p "    Paste your ngrok authtoken (or press Enter to skip for now): " NGROK_TOKEN
-  if [[ -n "${NGROK_TOKEN:-}" ]]; then
-    ngrok config add-authtoken "$NGROK_TOKEN"
-    ok "ngrok authtoken saved"
-  else
-    warn "Skipped ngrok authtoken (remote tunnel won't connect until configured)."
-  fi
+# Optional ngrok binary (only needed if WHATSAPP_MCP_TUNNEL=ngrok)
+if command -v ngrok >/dev/null 2>&1; then
+  ok "ngrok found (optional): $(command -v ngrok)"
 fi
 
 # 2. Sync Python virtualenv
@@ -352,17 +356,30 @@ else
   load_env || true
   DEFAULT_PORT="${WHATSAPP_MCP_PORT:-8765}"
   DEFAULT_URL="${WHATSAPP_MCP_PUBLIC_URL:-}"
+  DEFAULT_TUNNEL="${WHATSAPP_MCP_TUNNEL:-cloudflare}"
+  DEFAULT_CF_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}"
   NEW_PW="${WHATSAPP_MCP_OAUTH_PASSWORD:-}"
 
   if [[ "$ASSUME_YES" -eq 1 ]]; then
     NEW_PORT="$DEFAULT_PORT"
     NEW_URL="$DEFAULT_URL"
+    NEW_TUNNEL="$DEFAULT_TUNNEL"
+    NEW_CF_TOKEN="$DEFAULT_CF_TOKEN"
     if [[ -z "$NEW_PW" || "${#NEW_PW}" -lt 8 ]]; then
       NEW_PW="$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 24)"
       GENERATED_PW="$NEW_PW"
     fi
+    if [[ "$NEW_TUNNEL" == "cloudflare" || "$NEW_TUNNEL" == "cf" ]]; then
+      if [[ -z "$NEW_URL" || -z "$NEW_CF_TOKEN" ]]; then
+        err "Non-interactive install needs WHATSAPP_MCP_PUBLIC_URL and CLOUDFLARE_TUNNEL_TOKEN in the environment."
+        echo "    Create a named Cloudflare Tunnel in your own account, then re-run with those vars set."
+        exit 1
+      fi
+    fi
   else
-    echo "    Each Mac / WhatsApp account gets its own passphrase and optional static ngrok domain."
+    echo "    Bring your own Cloudflare account. Secrets stay in gitignored local/.env — never commit them."
+    echo "    Create a named tunnel: https://one.dash.cloudflare.com/ → Networks → Tunnels → Create"
+    echo "    Public hostname should point at http://127.0.0.1:PORT (default 8765)."
     echo ""
     while true; do
       read -r -p "    OAuth passphrase (min 8 chars, Enter to auto-generate strong random): " INPUT_PW
@@ -379,13 +396,62 @@ else
       fi
     done
 
-    echo "    ${DIM}Tip: Grab a free static domain at https://dashboard.ngrok.com/domains (use a unique domain per Mac).${RESET}"
-    read -r -p "    Static ngrok domain (optional, Enter for ephemeral URL) [${DEFAULT_URL}]: " INPUT_URL
-    NEW_URL="${INPUT_URL:-$DEFAULT_URL}"
-    if [[ -n "$NEW_URL" && ! "$NEW_URL" =~ ^https?:// ]]; then
-      NEW_URL="https://${NEW_URL}"
+    read -r -p "    Tunnel backend [cloudflare/ngrok/none] [${DEFAULT_TUNNEL}]: " INPUT_TUNNEL
+    NEW_TUNNEL="${INPUT_TUNNEL:-$DEFAULT_TUNNEL}"
+    case "$NEW_TUNNEL" in
+      cloudflare|cf|ngrok|none|off|local) ;;
+      *)
+        warn "Unknown tunnel '${NEW_TUNNEL}', defaulting to cloudflare"
+        NEW_TUNNEL="cloudflare"
+        ;;
+    esac
+
+    if [[ "$NEW_TUNNEL" == "cloudflare" || "$NEW_TUNNEL" == "cf" ]]; then
+      echo "    ${DIM}Public hostname from your Cloudflare Tunnel config (e.g. wa.example.com).${RESET}"
+      read -r -p "    Public hostname / URL [${DEFAULT_URL}]: " INPUT_URL
+      NEW_URL="${INPUT_URL:-$DEFAULT_URL}"
+      while [[ -z "${NEW_URL:-}" ]]; do
+        err "Cloudflare mode requires a public hostname."
+        read -r -p "    Public hostname / URL: " NEW_URL
+      done
+      if [[ ! "$NEW_URL" =~ ^https?:// ]]; then
+        NEW_URL="https://${NEW_URL}"
+      fi
+      NEW_URL="${NEW_URL%/}"
+
+      echo "    ${DIM}Paste the connector token from the tunnel's Install connector step.${RESET}"
+      if [[ -n "$DEFAULT_CF_TOKEN" ]]; then
+        read -r -p "    Cloudflare tunnel token [saved token kept if Enter]: " INPUT_CF_TOKEN
+        NEW_CF_TOKEN="${INPUT_CF_TOKEN:-$DEFAULT_CF_TOKEN}"
+      else
+        read -r -p "    Cloudflare tunnel token: " NEW_CF_TOKEN
+      fi
+      while [[ -z "${NEW_CF_TOKEN:-}" ]]; do
+        err "Cloudflare mode requires CLOUDFLARE_TUNNEL_TOKEN."
+        read -r -p "    Cloudflare tunnel token: " NEW_CF_TOKEN
+      done
+    elif [[ "$NEW_TUNNEL" == "ngrok" ]]; then
+      echo "    ${DIM}Optional static ngrok domain; leave blank for ephemeral.${RESET}"
+      read -r -p "    Public URL / ngrok domain [${DEFAULT_URL}]: " INPUT_URL
+      NEW_URL="${INPUT_URL:-$DEFAULT_URL}"
+      if [[ -n "$NEW_URL" && ! "$NEW_URL" =~ ^https?:// ]]; then
+        NEW_URL="https://${NEW_URL}"
+      fi
+      NEW_URL="${NEW_URL%/}"
+      NEW_CF_TOKEN=""
+    else
+      read -r -p "    Public URL (required for OAuth issuer) [${DEFAULT_URL}]: " INPUT_URL
+      NEW_URL="${INPUT_URL:-$DEFAULT_URL}"
+      while [[ -z "${NEW_URL:-}" ]]; do
+        err "Public URL is required when tunnel=none."
+        read -r -p "    Public URL: " NEW_URL
+      done
+      if [[ ! "$NEW_URL" =~ ^https?:// ]]; then
+        NEW_URL="https://${NEW_URL}"
+      fi
+      NEW_URL="${NEW_URL%/}"
+      NEW_CF_TOKEN=""
     fi
-    NEW_URL="${NEW_URL%/}"
 
     read -r -p "    Local HTTP port [${DEFAULT_PORT}]: " INPUT_PORT
     NEW_PORT="${INPUT_PORT:-$DEFAULT_PORT}"
@@ -393,10 +459,17 @@ else
 
   {
     echo "# Generated by install.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "# Keep this file private — it is gitignored under local/"
+    echo "WHATSAPP_MCP_TUNNEL=${NEW_TUNNEL}"
     if [[ -n "${NEW_URL:-}" ]]; then
       echo "WHATSAPP_MCP_PUBLIC_URL=${NEW_URL}"
     else
-      echo "# WHATSAPP_MCP_PUBLIC_URL=https://your-domain.ngrok-free.dev"
+      echo "# WHATSAPP_MCP_PUBLIC_URL=https://wa.example.com"
+    fi
+    if [[ -n "${NEW_CF_TOKEN:-}" ]]; then
+      echo "CLOUDFLARE_TUNNEL_TOKEN=${NEW_CF_TOKEN}"
+    else
+      echo "# CLOUDFLARE_TUNNEL_TOKEN=eyJ..."
     fi
     echo "WHATSAPP_MCP_OAUTH_PASSWORD=${NEW_PW}"
     echo "WHATSAPP_MCP_PORT=${NEW_PORT}"
@@ -421,8 +494,18 @@ LIVE_PUBLIC_URL=""
 if [[ "$INSTALL_LAUNCHD" -eq 1 ]]; then
   mkdir -p "$PLIST_DIR"
   UV_DIR="$(dirname "$(command -v uv)")"
-  NGROK_DIR="$(dirname "$(command -v ngrok)")"
-  SERVICE_PATH="${UV_DIR}:${NGROK_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  CF_DIR=""
+  if command -v cloudflared >/dev/null 2>&1; then
+    CF_DIR="$(dirname "$(command -v cloudflared)")"
+  fi
+  NGROK_DIR=""
+  if command -v ngrok >/dev/null 2>&1; then
+    NGROK_DIR="$(dirname "$(command -v ngrok)")"
+  fi
+  SERVICE_PATH="${UV_DIR}"
+  [[ -n "$CF_DIR" ]] && SERVICE_PATH="${SERVICE_PATH}:${CF_DIR}"
+  [[ -n "$NGROK_DIR" ]] && SERVICE_PATH="${SERVICE_PATH}:${NGROK_DIR}"
+  SERVICE_PATH="${SERVICE_PATH}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
   cat > "$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -472,7 +555,7 @@ EOF
   rm -f "$LOCAL_DIR/launchd.log"
   launchctl bootstrap "gui/${UID_NUM}" "$PLIST_PATH"
 
-  # Wait up to ~15 seconds for both local server and ngrok tunnel
+  # Wait up to ~15 seconds for the local server
   LOCAL_OK=0
   for _ in {1..30}; do
     if curl -sf --max-time 2 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
@@ -482,7 +565,7 @@ EOF
     sleep 0.5
   done
 
-  LIVE_PUBLIC_URL="$(get_live_ngrok_url)"
+  LIVE_PUBLIC_URL="$(resolve_public_url)"
   if [[ "$LOCAL_OK" -eq 1 ]]; then
     ok "Local server healthy on http://127.0.0.1:${PORT}/health"
   else
@@ -490,10 +573,20 @@ EOF
   fi
 
   if [[ -n "$LIVE_PUBLIC_URL" ]]; then
-    if curl -sf --max-time 6 "${LIVE_PUBLIC_URL}/health" >/dev/null 2>&1; then
+    # Cloudflare can take a few seconds after cloudflared connects.
+    PUBLIC_OK=0
+    for _ in {1..20}; do
+      if curl -sf --max-time 6 "${LIVE_PUBLIC_URL}/health" >/dev/null 2>&1; then
+        PUBLIC_OK=1
+        break
+      fi
+      sleep 0.5
+    done
+    if [[ "$PUBLIC_OK" -eq 1 ]]; then
       ok "Public HTTPS tunnel verified: ${LIVE_PUBLIC_URL}/health"
     else
-      warn "Tunnel URL detected (${LIVE_PUBLIC_URL}) but public /health check failed."
+      warn "Public URL configured (${LIVE_PUBLIC_URL}) but /health check failed."
+      warn "Check local/cloudflared.log (or local/ngrok.log) and your tunnel hostname config."
     fi
   fi
 
@@ -568,11 +661,13 @@ echo "${BOLD}================================================================${R
 echo "${GREEN}${BOLD}WhatsApp MCP is ready!${RESET}"
 if [[ -n "$LIVE_PUBLIC_URL" ]]; then
   echo "  MCP URL (OAuth):  ${BOLD}${LIVE_PUBLIC_URL}/mcp${RESET}"
-  echo "  Remote Log UI:    ${LIVE_PUBLIC_URL}/logs"
+  echo "  Dashboard:        ${LIVE_PUBLIC_URL}/  ${DIM}(passphrase; copy cloud-agent fields)${RESET}"
 elif [[ -n "${WHATSAPP_MCP_PUBLIC_URL:-}" ]]; then
   echo "  MCP URL (OAuth):  ${BOLD}${WHATSAPP_MCP_PUBLIC_URL%/}/mcp${RESET}"
+  echo "  Dashboard:        ${WHATSAPP_MCP_PUBLIC_URL%/}/"
 fi
-echo "  Local Log UI:     http://127.0.0.1:${PORT}/logs ${DIM}(no login required)${RESET}"
+echo "  Local dashboard:  http://127.0.0.1:${PORT}/ ${DIM}(no login; copy MCP name / URL / passphrase)${RESET}"
+echo "  Local Log UI:     http://127.0.0.1:${PORT}/logs"
 if [[ -n "$GENERATED_PW" ]]; then
   echo "  OAuth Passphrase: ${YELLOW}${BOLD}${GENERATED_PW}${RESET} ${DIM}(saved in local/.env)${RESET}"
 else

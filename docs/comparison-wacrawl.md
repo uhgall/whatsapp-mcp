@@ -82,7 +82,7 @@ OURS
 
 ## What we do better (vs the combo)
 
-1. **Cloud agents.** Their stack is explicitly local/privacy-framed. We ship OAuth 2.1 Streamable HTTP, ngrok/LaunchAgent, and content-addressed signed media URLs so ChatGPT/Claude.ai/Muse can render photos without re-uploading base64 every turn.
+1. **Cloud agents.** Their stack is explicitly local/privacy-framed. We ship OAuth 2.1 Streamable HTTP, Cloudflare Tunnel/LaunchAgent, and content-addressed signed media URLs so ChatGPT/Claude.ai/Muse can render photos without re-uploading base64 every turn.
 2. **Hard read-only.** No draft/send path, no Accessibility automation, no invite-link store. Safer default when a cloud model holds a token.
 3. **True live-by-default.** No dual-source mental model, no 6h lag, no “use `recent_messages` or you’ll be wrong.”
 4. **Access audit.** `/logs` answers “which agent pulled which chats/media?” Their combo has sync/transcribe logs, not per-agent request/response audit with revoke.

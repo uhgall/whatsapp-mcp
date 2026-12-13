@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import TextContent
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from whatsapp_mcp.audit import AgentIdentity
 from whatsapp_mcp.audit_ui import LOGOUT_FORM, VIEWER_API_HEADERS, VIEWER_HTML_HEADERS, ViewerAuthGuard
@@ -269,18 +269,9 @@ def browse_routes(
     """Build (path, methods, handler) tuples for /browse and /api/browse/*."""
 
     def _unauthorized(*, is_html: bool) -> Response:
-        if not guard.can_login_remotely:
-            return JSONResponse(
-                {
-                    "error": "Forbidden",
-                    "detail": "Browse UI is restricted to localhost unless a server passphrase or API key is configured.",
-                },
-                status_code=403,
-                headers=VIEWER_API_HEADERS,
-            )
         if is_html:
-            return RedirectResponse("/logs/login?next=/browse", status_code=302, headers=VIEWER_API_HEADERS)
-        return JSONResponse({"error": "Unauthorized"}, status_code=401, headers=VIEWER_API_HEADERS)
+            return HTMLResponse("Not Found", status_code=404, headers=VIEWER_HTML_HEADERS)
+        return JSONResponse({"error": "Not Found"}, status_code=404, headers=VIEWER_API_HEADERS)
 
     async def browse_page(request: Request) -> Response:
         ok, is_remote = guard.is_authorized(request)
