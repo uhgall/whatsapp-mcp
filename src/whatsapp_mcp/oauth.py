@@ -193,6 +193,26 @@ class LocalOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         """Constant-time check against the configured server passphrase."""
         return bool(candidate) and hmac.compare_digest(candidate, self._password)
 
+    def session_summary(self) -> dict[str, int]:
+        """Return counts of registered clients and active (non-expired) signed-in grants."""
+        now = int(time.time())
+        try:
+            with self._connect() as conn:
+                clients = int(conn.execute("SELECT COUNT(*) FROM oauth_clients").fetchone()[0])
+                active_grants = int(
+                    conn.execute(
+                        "SELECT COUNT(DISTINCT grant_id) FROM ("
+                        "  SELECT grant_id FROM oauth_access_tokens WHERE expires_at > ? "
+                        "  UNION "
+                        "  SELECT grant_id FROM oauth_refresh_tokens WHERE expires_at > ?"
+                        ")",
+                        (now, now),
+                    ).fetchone()[0]
+                )
+            return {"clients": clients, "active_grants": active_grants}
+        except sqlite3.Error:
+            return {"clients": 0, "active_grants": 0}
+
     def _prune_ephemeral(self) -> None:
         now = time.time()
         expired_pending = [k for k, v in self._pending.items() if v.expires_at <= now]

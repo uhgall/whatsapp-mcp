@@ -70,6 +70,8 @@ from whatsapp_mcp.media_urls import (
     sha256_bytes,
     sha256_file,
 )
+from whatsapp_mcp.digest import DigestConfig, MediaDigester
+from whatsapp_mcp.openrouter import OpenRouterClient
 from whatsapp_mcp.search_index import MessageSearchIndex, resolve_search_index_path
 
 if TYPE_CHECKING:
@@ -340,6 +342,8 @@ def create_server(
 
     repo = WhatsAppRepository(db_dir=db_dir, search_index=search_index)
 
+    digester = MediaDigester(repo, client=OpenRouterClient(), config=DigestConfig.from_env())
+
     active_audit = audit_logger
     if active_audit is None and enable_audit_log:
         resolved_audit_path = audit_log_path or os.environ.get("WHATSAPP_MCP_AUDIT_LOG_DB")
@@ -350,7 +354,7 @@ def create_server(
         title="WhatsApp Conversations (macOS)",
         description="Read-only MCP server for searching and reading local macOS WhatsApp Desktop SQLite conversations.",
         instructions=load_agent_instructions(),
-        version="0.3.0",
+        version="0.4.0",
         auth_server_provider=oauth_provider,
         auth=oauth_provider.build_auth_settings() if oauth_provider else None,
         audit_logger=active_audit,
@@ -621,7 +625,7 @@ def create_server(
             secret_verifier=secret_verifier,
         )
         register_browse_routes(mcp, repo, guard=mcp._viewer_guard)
-        register_home_route(mcp, guard=mcp._viewer_guard, oauth_provider=oauth_provider)
+        register_home_route(mcp, guard=mcp._viewer_guard, oauth_provider=oauth_provider, repo=repo)
     else:
         # Browse UI still useful without audit log (localhost-only when no verifier).
         browse_guard = ViewerAuthGuard(secret_verifier=None, allow_remote=False)
@@ -632,7 +636,7 @@ def create_server(
         if oauth_provider is not None:
             browse_guard.add_secret_verifier(oauth_provider.verify_password)
         register_browse_routes(mcp, repo, guard=browse_guard)
-        register_home_route(mcp, guard=browse_guard, oauth_provider=oauth_provider)
+        register_home_route(mcp, guard=browse_guard, oauth_provider=oauth_provider, repo=repo)
         mcp._viewer_guard = browse_guard
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -701,7 +705,7 @@ def create_server(
             include_system: Include system/group notices (default False).
             oldest_first: If True, paginate from the oldest matching message forward instead of newest backward.
         """
-        return repo.get_messages(
+        result = repo.get_messages(
             chat_id=chat_id,
             jid=jid,
             limit=limit,
@@ -712,6 +716,7 @@ def create_server(
             include_system=include_system,
             oldest_first=oldest_first,
         )
+        return digester.attach_to_result(result, include_long=False)
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def search_messages(
@@ -751,7 +756,7 @@ def create_server(
             limit: Maximum results to return (1-100, default 30).
             offset: Pagination offset (default 0).
         """
-        return repo.search_messages(
+        result = repo.search_messages(
             query=query,
             chat_id=chat_id,
             jid=jid,
@@ -766,6 +771,7 @@ def create_server(
             limit=limit,
             offset=offset,
         )
+        return digester.attach_to_result(result, include_long=True)
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def get_message_context(
@@ -784,12 +790,13 @@ def create_server(
             after_count: Number of following messages to include (0-50, default 10).
             include_system: Include system/group notices (default False).
         """
-        return repo.get_message_context(
+        result = repo.get_message_context(
             message_id=message_id,
             before_count=before_count,
             after_count=after_count,
             include_system=include_system,
         )
+        return digester.attach_to_result(result, include_long=False)
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def search_contacts(
@@ -819,12 +826,13 @@ def create_server(
             include_system: Include system/group notices (default False).
             limit: Maximum total messages to return across all chats (1-250, default 100).
         """
-        return repo.get_recent_activity(
+        result = repo.get_recent_activity(
             hours=hours,
             unread_only=unread_only,
             include_system=include_system,
             limit=limit,
         )
+        return digester.attach_to_result(result, include_long=False)
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def get_stats(
@@ -840,6 +848,42 @@ def create_server(
             before: Optional ISO-8601 end date for message counts and top chats.
         """
         return repo.get_stats(top_chats=top_chats, after=after, before=before)
+
+    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+    def digest_media(
+        message_id: int,
+        short_words: int | None = None,
+        force: bool = False,
+        focus: str | None = None,
+    ) -> dict[str, Any]:
+        """Create short + detailed digests of a WhatsApp attachment (image, video, audio/voice note, PDF, or document).
+
+        Uses OpenRouter with the same digester approach as AllAlong (default model ``meta/muse-ember-1.1:free``).
+        One call returns both:
+        - ``short`` (~100 words by default; see ``short_words`` / WHATSAPP_MCP_DIGEST_SHORT_WORDS)
+        - ``long`` (detailed, no length cap)
+
+        After caching, ``short`` is attached automatically as ``media.digest`` on message tools,
+        and ``long`` as ``media.digest_detail`` on ``search_messages`` hits — so agents usually
+        do not need to call this tool again.
+
+        Requires ``OPENROUTER_API_KEY`` in the environment / ``local/.env``.
+
+        Args:
+            message_id: Numeric message_id from get_messages / search_messages / get_recent_activity.
+            short_words: Soft word budget for the short digest (default from WHATSAPP_MCP_DIGEST_SHORT_WORDS, usually 100).
+            force: If True, ignore the cache and regenerate.
+            focus: Optional extra instruction (e.g. "extract the invoice total and due date").
+        """
+        try:
+            return digester.digest(
+                message_id,
+                short_words=short_words,
+                force=force,
+                focus=focus,
+            )
+        except Exception as exc:
+            raise ToolError(str(exc)) from exc
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def get_media(
@@ -891,6 +935,9 @@ def create_server(
             raise ToolError(str(exc)) from exc
 
         meta = attachment.to_metadata_dict()
+        cached_digest = digester.lookup(message_id)
+        if cached_digest is not None:
+            meta["digest"] = cached_digest["short"]
         mime = attachment.mime_type or "application/octet-stream"
         is_inline_image = mime in INLINE_IMAGE_MIME_TYPES
 

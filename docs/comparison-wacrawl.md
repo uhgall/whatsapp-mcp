@@ -154,18 +154,21 @@ OURS
 
 7. **Optional sidecar FTS / mirror archive** — **Done** (incremental FTS5 sidecar; not a full durable archive / iPhone history).
 
-8. **Local voice transcription (opt-in)** — **TODO**  
-   Whisper/MLX or `whisper.cpp`, store transcripts beside audit DB, join into `search_messages`. Separate DB so we never write WhatsApp or require their archive. Vocabulary file from user’s own outgoing text is a clever touch.
+8. **Local voice transcription (opt-in)** — **partial**  
+   `digest_media` summarizes voice notes via OpenRouter (native audio on muse-ember, Whisper STT fallback). Still TODO: persist transcripts and join them into `search_messages` (local Whisper/MLX optional).
 
 9. **Attachment finder that merges “just arrived”** — **TODO**  
    Even though we’re live-by-default, a dedicated `find_attachments(chat, type, contains, since)` with good ranking matches their “show me the PDF Laura sent” UX better than generic `search_messages` + `get_media`.
 
 10. **PDF first-page preview via `sips`** — **Skip.** Agents can read PDF bytes / signed URLs; their Aug 2026 path was a Claude Desktop vision workaround.
 
-11. **Stale / health hints in tool responses**  
+11. **Local timestamps** — **TODO**  
+    Tool timestamps are ISO-8601 UTC. The server should present them in the user's timezone automatically. Still need to decide the source of that zone (this Mac's local zone vs a configured zone) and how date filters (`after` / `before`) accept local times without shifting the wrong day.
+
+12. **Stale / health hints in tool responses**  
     If ChatStorage mtime or newest message is odd, or FDA fails, return structured warnings in tool output (they warn when archive lags `wacrawl doctor`).
 
-12. **Claude Desktop register helper**  
+13. **Claude Desktop register helper**  
     Absolute paths, “quit Claude before editing config” guard, optional dedicated runtime note for FDA — reduce support friction even though we also do remote HTTP.
 
 ### P2 — only if product direction expands
@@ -192,12 +195,13 @@ OURS
 | 3 | Harden blob filtering + caption/filename split in all message formatters | Parity with their display quality | Done — `looks_like_blob` + caption/filename rules |
 | 4 | `export_media` tool | Unlocks “save the contract photo” without leaving MCP | Skip — signed `media_url` covers remote; local path in metadata |
 | 5 | `find_attachments` | “Show me the PDF Laura sent” UX better than search → get_media | **TODO** |
-| 6 | Whisper sidecar + searchable transcripts | Closes the biggest content gap (voice notes) | **TODO** |
+| 6 | Whisper sidecar + searchable transcripts | Digests cover on-demand voice summary; searchable transcripts still open | **partial** |
 | 7 | FTS mirror + substring mode | Closes the biggest retrieval gap | Done — sidecar FTS5 (`search_index.sqlite`, background sync + reconcile); `search_messages(mode=auto\|like, sort=recent\|relevance)` |
 | 8 | PDF first-page `sips` preview | Vision workaround when clients can’t take PDF bytes | Skip — agents can read PDFs / signed URLs directly |
 | 9 | Human thread browser | Manual MCP tool exercise with a friendly UI | Done — `/browse` (same auth as `/logs`) |
 | 10 | Draft/send via WhatsApp.app | Closed reply loop | Won’t do — stay read-only |
 | 11 | Claude Desktop installer polish | One-liner / FDA runtime | Not yet |
+| 12 | Automatic timezone adjustment | Timestamps are UTC; agents and users think in local time. Decide zone source, then shift display and date filters | **TODO** |
 
 ---
 

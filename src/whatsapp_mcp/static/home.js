@@ -44,4 +44,10 @@
       if (text) copyText(text, btn);
     });
   });
+
+  document.querySelectorAll(".refresh-btn").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      window.location.reload();
+    });
+  });
 })();

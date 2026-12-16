@@ -3,35 +3,89 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>WhatsApp MCP</title>
+  <title>WhatsApp for AI · Dashboard</title>
   <link rel="stylesheet" href="/static/common.css" />
   <link rel="stylesheet" href="/static/home.css" />
 </head>
-<body class="centered">
-  <div class="panel-card home-card">
-    <div class="top-row">
-      <div class="badge">WhatsApp MCP · read-only</div>
-      <!--LOGOUT-->
+<body class="dash-body">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">W</div>
+        <div>
+          <h1>WhatsApp for AI</h1>
+          <div class="brand-sub">Read-only local bridge · Dashboard</div>
+        </div>
+      </div>
+      <nav class="topnav" aria-label="Main tools">
+        <!--TOP_STATUS-->
+        <a class="nav-btn" href="/browse">Browse chats</a>
+        <a class="nav-btn" href="/logs">Activity log</a>
+        <!--LOGOUT-->
+      </nav>
     </div>
-    <h1>Local WhatsApp for agents</h1>
-    <p>Pick a human UI, or point a cloud MCP client at your tunnel URL.</p>
-    <div class="links">
-      <a class="item" href="/browse">
-        <strong>Browse</strong>
-        <span>Read chats, search, and run the same tools agents use.</span>
+  </header>
+
+  <main class="dash-wrap">
+    <!--HERO-->
+
+    <section class="destinations" aria-label="Quick links">
+      <a class="dest-card" href="/browse">
+        <div class="dest-copy">
+          <div class="dest-eyebrow">Explore directly</div>
+          <h3>Browse chats</h3>
+          <p>Search conversations, read message threads, and preview photos using the same read-only tools your AI apps use.</p>
+        </div>
+        <span class="dest-go">Open Browse →</span>
       </a>
-      <a class="item" href="/logs">
-        <strong>Activity log</strong>
-        <span>See which agents called which tools, plus media access.</span>
+      <a class="dest-card" href="/logs">
+        <div class="dest-copy">
+          <div class="dest-eyebrow">Audit &amp; control</div>
+          <h3>Activity log</h3>
+          <p>See every search, message read, and photo accessed by your AI apps — and revoke any shared photo link in one click.</p>
+        </div>
+        <span class="dest-go">Open Activity log →</span>
       </a>
-      <a class="item" href="/health">
-        <strong>Health</strong>
-        <span>JSON status check for monitoring.</span>
+      <a class="dest-card" href="#connect">
+        <div class="dest-copy">
+          <div class="dest-eyebrow">Get started</div>
+          <h3>Connect a cloud AI app</h3>
+          <p>Copy the connector name, server address, and approval passphrase to link ChatGPT, Claude, or Muse.</p>
+        </div>
+        <span class="dest-go">Jump to setup →</span>
       </a>
+      <a class="dest-card" href="#how">
+        <div class="dest-copy">
+          <div class="dest-eyebrow">Overview</div>
+          <h3>How it works</h3>
+          <p>See what runs on this Mac, what the tunnel exposes, and how your chats stay private.</p>
+        </div>
+        <span class="dest-go">Jump to overview →</span>
+      </a>
+    </section>
+
+    <!--STATS-->
+
+    <div class="main-grid">
+      <div class="col-left">
+        <!--SETUP-->
+      </div>
+      <div class="col-right">
+        <!--ACTIVITY-->
+      </div>
     </div>
-    <!--SETUP-->
-    <div class="foot">MCP endpoint: <code>/mcp</code> · this dashboard is localhost-only; the public tunnel publishes MCP / OAuth / media only</div>
-  </div>
+
+    <!--HOW-->
+
+    <!--INSTRUCTIONS-->
+
+    <!--TOOL_DESCRIPTIONS-->
+
+    <footer class="dash-foot">
+      Local dashboard only (<code>127.0.0.1</code>) — your public web tunnel only exposes the AI connector address, sign-in flow, and signed photo links.
+    </footer>
+  </main>
+
   <script src="/static/home.js"></script>
 </body>
 </html>

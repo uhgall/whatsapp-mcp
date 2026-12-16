@@ -135,10 +135,21 @@ TOOL_CATALOG: list[dict[str, Any]] = [
             {"name": "thumbnail", "label": "Thumbnail only", "type": "checkbox"},
         ],
     },
+    {
+        "id": "digest_media",
+        "label": "Digest",
+        "blurb": "Summarize an attachment via OpenRouter (image, video, audio, PDF, docs).",
+        "fields": [
+            {"name": "message_id", "label": "Message ID", "type": "number", "required": True},
+            {"name": "short_words", "label": "Short digest words", "type": "number", "default": 100},
+            {"name": "focus", "label": "Focus (optional)", "type": "text"},
+            {"name": "force", "label": "Force refresh", "type": "checkbox"},
+        ],
+    },
 ]
 
 _CATALOG_BY_ID = {t["id"]: t for t in TOOL_CATALOG}
-_INT_FIELDS = {"limit", "offset", "before_count", "after_count", "top_chats"}
+_INT_FIELDS = {"limit", "offset", "before_count", "after_count", "top_chats", "short_words"}
 
 
 def render_browse_html(*, show_logout: bool = False) -> str:

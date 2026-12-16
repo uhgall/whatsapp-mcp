@@ -278,6 +278,20 @@ def test_load_agent_instructions_from_bundled_file() -> None:
     assert "read-only" in text.lower() or "Read-only" in text
     assert "get_media" in text
     assert "media_url" in text
+    assert "digest_media" not in text
+
+
+def test_home_shows_tool_descriptions_as_sent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from whatsapp_mcp.home_ui import render_home_html
+
+    monkeypatch.setenv("WHATSAPP_MCP_AUDIT_LOG_DB", str(tmp_path / "audit.sqlite"))
+    mcp, _repo = create_server(enable_search_index=False)
+    page = render_home_html(mcp=mcp)
+    assert 'id="tool-descriptions"' in page
+    assert "<h4>list_chats</h4>" in page
+    # Raw docstring indentation is part of the description string the client receives.
+    assert "        Args:" in page
+    assert "inputSchema" in page
 
 
 def test_backup_chat_storage_skips_shrink_and_prunes(tmp_path: Path) -> None:
@@ -603,6 +617,7 @@ async def test_mcp_tools_and_resources(sample_whatsapp_dir: Path) -> None:
         "get_recent_activity",
         "get_stats",
         "get_media",
+        "digest_media",
     }
     for t in tools:
         assert t.annotations is not None
@@ -1523,11 +1538,16 @@ def test_browse_ui_tools(sample_whatsapp_dir: Path) -> None:
     with TestClient(app, client=("127.0.0.1", 55555)) as client:
         home = client.get("/", headers={"Host": "127.0.0.1:8765"})
         assert home.status_code == 200
+        assert "Dashboard" in home.text
+        assert "System health" in home.text
+        assert 'class="health-item' in home.text
+        assert "WhatsApp Desktop database" not in home.text
+        assert "How it works" in home.text
         assert 'href="/browse"' in home.text
         assert 'href="/logs"' in home.text
-        assert "Connect a cloud agent" in home.text
+        assert 'href="/health"' not in home.text
+        assert "Connect a cloud AI app" in home.text
         assert '<script src="/static/home.js"></script>' in home.text
-        assert "WHATSAPP_MCP_PUBLIC_URL" in home.text
         assert "<!--" not in home.text.split("<body", 1)[1]
 
         page = client.get("/browse", headers={"Host": "127.0.0.1:8765"})
@@ -1689,11 +1709,17 @@ def test_home_dashboard_cloud_agent_copy_fields(sample_whatsapp_dir: Path, tmp_p
     with TestClient(app, client=("127.0.0.1", 55555)) as client:
         local = client.get("/", headers={"Host": "127.0.0.1:8765"})
         assert local.status_code == 200
-        assert "Connect a cloud agent" in local.text
+        assert "Dashboard" in local.text
+        assert "System health" in local.text
+        assert "Cloud connection &amp; sign-in" in local.text
+        assert "Connect a cloud AI app" in local.text
+        assert "How it works" in local.text
         assert 'data-copy="whatsapp"' in local.text
         assert 'data-copy="https://wa.example.com/mcp"' in local.text
         assert f'data-copy="{password}"' in local.text
         assert "Copy" in local.text
+        assert 'href="/browse"' in local.text and 'href="/logs"' in local.text
+        assert 'href="/health"' not in local.text
 
         # Public tunnel must not expose the human dashboard (copy fields stay on localhost).
         assert client.get("/", headers=remote).status_code == 404

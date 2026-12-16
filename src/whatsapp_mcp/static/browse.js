@@ -263,6 +263,12 @@
       return wrap;
     }
 
+    if (name === "digest_media") {
+      setTitle("Digest");
+      wrap.appendChild(renderDigestResult(result));
+      return wrap;
+    }
+
     setTitle(name);
     wrap.appendChild(el("pre", { className: "raw", text: JSON.stringify(result, null, 2) }));
     return wrap;
@@ -437,6 +443,10 @@
         onClick: () => toggleInlineMedia(m, slot, btn),
       });
       actions.push(btn);
+      actions.push(el("button", {
+        type: "button", text: "Digest", title: "Summarize this attachment with OpenRouter",
+        onClick: () => runDigest(m, slot, btn),
+      }));
     }
     if (m.chat_id && !inThread) {
       actions.push(el("button", { type: "button", text: "Open chat", onClick: () => openChat({ chat_id: m.chat_id, name: m.chat_name }) }));
@@ -452,6 +462,67 @@
       actions.length ? el("div", { className: "actions" }, actions) : null,
       slot,
     ]);
+  }
+
+
+  async function runDigest(m, slot, mediaBtn) {
+    slot.classList.add("open");
+    slot.replaceChildren(el("div", { className: "empty", text: "Digesting attachment…" }));
+    try {
+      const { res, data } = await apiTool("digest_media", { message_id: m.message_id, short_words: 100 });
+      if (!res.ok || data.error) {
+        slot.replaceChildren(el("div", { className: "errbox", text: data.error || "Digest failed" }));
+        return;
+      }
+      slot.replaceChildren(renderDigestResult(data.result));
+      if (mediaBtn) mediaBtn.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    } catch (err) {
+      slot.replaceChildren(el("div", { className: "errbox", text: String(err) }));
+    }
+  }
+
+  function renderDigestFields(fields, label) {
+    const wrap = el("div", { className: "digest-block" });
+    if (label) wrap.appendChild(el("div", { className: "meta-line", text: label }));
+    wrap.appendChild(el("div", { className: "body", text: fields.title || fields.rendered || "Digest" }));
+    if (fields.what_it_is) wrap.appendChild(el("div", { className: "notice", text: fields.what_it_is }));
+    const pts = fields.key_points || [];
+    if (pts.length) {
+      const ul = el("ul", { className: "digest-points" });
+      pts.forEach((p) => ul.appendChild(el("li", { text: p })));
+      wrap.appendChild(ul);
+    }
+    const extras = [];
+    if ((fields.entities || []).length) extras.push("Entities: " + fields.entities.join(", "));
+    if ((fields.numbers || []).length) extras.push("Numbers: " + fields.numbers.join(", "));
+    if (extras.length) wrap.appendChild(el("div", { className: "meta-line", text: extras.join(" · ") }));
+    return wrap;
+  }
+
+  function renderDigestResult(result) {
+    const card = el("div", { className: "media-card" });
+    const status = result.status || "";
+    if (status === "not_downloaded" || status === "no_media" || status === "too_large" || status === "unsupported" || status === "failed") {
+      card.appendChild(el("div", { className: "notice", text: result.note || result.error || status }));
+      return card;
+    }
+    card.appendChild(el("div", {
+      className: "meta-line",
+      text: [
+        "digest",
+        status === "cached" ? "cached" : "fresh",
+        result.kind || "",
+        result.model || "",
+        result.short_words != null ? ("short ~" + result.short_words + " words") : "",
+        result.latency_ms != null ? (Math.round(result.latency_ms) + " ms") : "",
+        result.cost_usd != null ? ("$" + Number(result.cost_usd).toFixed(4)) : "",
+      ].filter(Boolean).join(" · "),
+    }));
+    const short = result.short || result.fields;
+    const long = result.long;
+    if (short) card.appendChild(renderDigestFields(short, "Short"));
+    if (long) card.appendChild(renderDigestFields(long, "Detailed"));
+    return card;
   }
 
   // ---------------------------------------------------------------- boot

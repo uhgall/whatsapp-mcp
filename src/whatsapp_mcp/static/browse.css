@@ -145,3 +145,10 @@ pre.raw {
 .thread-tools { display: flex; gap: 8px; margin-bottom: 10px; }
 .thread-tools .spacer { flex: 1; }
 .form-actions { margin-top: 12px; }
+
+.digest-points { margin: 8px 0 0; padding-left: 18px; font-size: 13px; line-height: 1.4; }
+.digest-points li { margin: 2px 0; }
+
+.digest-block { margin-top: 10px; padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent); }
+.digest-block:first-of-type { border-top: 0; padding-top: 0; margin-top: 6px; }
+

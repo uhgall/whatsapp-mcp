@@ -276,21 +276,15 @@ fi
 
 # 2. Sync Python virtualenv
 info "Step 2/5: Installing Python dependencies (uv sync)"
-# macOS Full Disk Access is granted to the interpreter binary. Homebrew's Python lives in a
-# versioned Cellar path that changes on every `brew upgrade`, which silently revokes access.
-# A uv-managed interpreter only changes when you upgrade it explicitly.
+# macOS Full Disk Access is granted to a specific binary path. Homebrew Cellar paths and
+# versioned uv CPython paths both change on upgrade and silently drop the grant.
+# We copy a standalone CPython into a fixed location and name it whatsapp-mcp-python so:
+#   - the path never changes across upgrades
+#   - the permission dialog says "whatsapp-mcp-python" instead of "python3.11"
 export UV_PYTHON_PREFERENCE=only-managed
-VENV_PY_REAL="$(readlink -f .venv/bin/python 2>/dev/null || true)"
-case "$VENV_PY_REAL" in
-  /opt/homebrew/*|/usr/local/Cellar/*|/usr/local/opt/*)
-    warn "Existing .venv uses Homebrew Python ($VENV_PY_REAL); recreating it with a uv-managed Python."
-    warn "You will need to grant Full Disk Access to the new interpreter once (path printed below)."
-    rm -rf .venv
-    ;;
-esac
-uv -q python install "$(cat .python-version 2>/dev/null || echo 3.11)"
-uv sync --quiet
-PYTHON_REAL="$(readlink -f .venv/bin/python)"
+FDA_PY="$(bash "$ROOT_DIR/scripts/ensure-fda-python.sh")"
+PYTHON_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$FDA_PY")"
+ok "Pinned FDA runtime: $FDA_PY"
 ok "Virtual environment ready (.venv → $PYTHON_REAL)"
 
 # 3. Check WhatsApp Desktop SQLite & Full Disk Access
@@ -319,6 +313,9 @@ case "$DB_CHECK_OUT" in
   OK:*)
     IFS=':' read -r _ db_path chat_count <<< "$DB_CHECK_OUT"
     ok "WhatsApp DB readable (${chat_count} chats found)"
+    echo "    If macOS still prompts for access, grant Full Disk Access once to:"
+    echo "      ${FDA_PY}"
+    echo "    (System Settings → Privacy & Security → Full Disk Access → + → Cmd+Shift+G)"
     ;;
   MISSING:*)
     db_path="${DB_CHECK_OUT#MISSING:}"
@@ -326,15 +323,17 @@ case "$DB_CHECK_OUT" in
     echo "    Make sure WhatsApp Desktop for macOS is installed, signed in, and synced."
     ;;
   DENIED:*)
-    warn "Full Disk Access appears to be required to read WhatsApp's container."
-    echo "    Open System Settings -> Privacy & Security -> Full Disk Access, click +,"
-    echo "    press Cmd+Shift+G and add this interpreter (used by the background services):"
-    echo "      $PYTHON_REAL"
-    echo "    Also enable your Terminal app for running the server by hand."
+    warn "Full Disk Access is required to read WhatsApp's container."
+    echo "    Open System Settings → Privacy & Security → Full Disk Access, click +,"
+    echo "    press Cmd+Shift+G and paste this path (do this once; it survives upgrades):"
+    echo "      ${FDA_PY}"
+    echo "    Toggle it ON, then restart the service: ./install.sh --restart"
     if [[ "$ASSUME_YES" -eq 0 ]]; then
       read -r -p "    Open Full Disk Access settings now? [Y/n]: " OPEN_FDA
       if [[ -z "${OPEN_FDA:-}" || "$OPEN_FDA" =~ ^[Yy]$ ]]; then
         open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles" || true
+        # Pre-fill Finder Go-to sheet with the binary's parent folder when possible.
+        open -R "$FDA_PY" 2>/dev/null || true
       fi
     fi
     ;;

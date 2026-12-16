@@ -10,6 +10,7 @@
   --accent-dim: rgba(61, 214, 140, 0.14);
   --accent-line: rgba(61, 214, 140, 0.35);
   --danger: #f07178;
+  --warn: #e6b84d;
   --radius: 12px;
   --font: "IBM Plex Sans", "Segoe UI", sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, Menlo, monospace;
