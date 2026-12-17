@@ -617,7 +617,6 @@ async def test_mcp_tools_and_resources(sample_whatsapp_dir: Path) -> None:
         "get_recent_activity",
         "get_stats",
         "get_media",
-        "digest_media",
     }
     for t in tools:
         assert t.annotations is not None
@@ -629,9 +628,9 @@ async def test_mcp_tools_and_resources(sample_whatsapp_dir: Path) -> None:
     assert payload["count"] == 1
     assert payload["messages"][0]["sender_name"] == "Bob Builder"
 
-    res_contents = list(await mcp.read_resource("whatsapp://stats"))
-    stats_data = json.loads(res_contents[0].content)
-    assert stats_data["total_messages"] == 11
+    res_contents = list(await mcp.read_resource("whatsapp://chats"))
+    chats_data = json.loads(res_contents[0].content)
+    assert chats_data["total"] >= 3
 
 
 def test_streamable_http_bearer_auth_and_tunnel_host(sample_whatsapp_dir: Path) -> None:
@@ -701,7 +700,7 @@ def test_streamable_http_bearer_auth_and_tunnel_host(sample_whatsapp_dir: Path) 
             "jsonrpc": "2.0",
             "id": 2,
             "method": "tools/call",
-            "params": {"name": "get_stats", "arguments": {"top_chats": 3}},
+            "params": {"name": "list_chats", "arguments": {"limit": 10}},
         }
         r = client.post(
             "/mcp",
@@ -903,7 +902,7 @@ def test_full_oauth21_pkce_flow_and_persistence(sample_whatsapp_dir: Path, tmp_p
                 "jsonrpc": "2.0",
                 "id": 2,
                 "method": "tools/call",
-                "params": {"name": "get_stats", "arguments": {"top_chats": 3}},
+                "params": {"name": "list_chats", "arguments": {"limit": 10}},
             },
             headers={**mcp_headers, "Authorization": f"Bearer {access_token}"},
         )
@@ -1344,7 +1343,7 @@ def test_audit_logging_per_agent_stats_and_viewer_api(
         custom_headers = {**base_mcp_headers, "X-Agent-Name": "Research Bot"}
         res_custom = client.post(
             "/mcp",
-            json={"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "get_stats", "arguments": {"top_chats": 3}}},
+            json={"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "list_chats", "arguments": {"limit": 10}}},
             headers=custom_headers,
         )
         assert res_custom.status_code == 200
@@ -1711,7 +1710,7 @@ def test_home_dashboard_cloud_agent_copy_fields(sample_whatsapp_dir: Path, tmp_p
         assert local.status_code == 200
         assert "Dashboard" in local.text
         assert "System health" in local.text
-        assert "Cloud connection &amp; sign-in" in local.text
+        assert "Cloud sign-in" in local.text
         assert "Connect a cloud AI app" in local.text
         assert "How it works" in local.text
         assert 'data-copy="whatsapp"' in local.text

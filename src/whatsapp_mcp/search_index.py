@@ -13,6 +13,11 @@ from pathlib import Path
 from typing import Any
 
 from whatsapp_mcp.db import looks_like_blob, sanitize_whatsapp_text
+from whatsapp_mcp.limits import (
+    SEARCH_INDEX_BATCH,
+    SEARCH_INDEX_RECONCILE_S,
+    SEARCH_INDEX_REFRESH_S,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -21,9 +26,9 @@ DEFAULT_SEARCH_INDEX_PATH = Path("~/.config/whatsapp-mcp/search_index.sqlite").e
 # Bump when the FTS table layout or tokenizer changes; mismatches trigger a full rebuild.
 SCHEMA_VERSION = "2"
 
-_BATCH_SIZE = 5_000
-_REFRESH_INTERVAL_SECONDS = 30.0
-_RECONCILE_INTERVAL_SECONDS = 30 * 60.0
+_BATCH_SIZE = SEARCH_INDEX_BATCH
+_REFRESH_INTERVAL_SECONDS = SEARCH_INDEX_REFRESH_S
+_RECONCILE_INTERVAL_SECONDS = SEARCH_INDEX_RECONCILE_S
 
 _SOURCE_FILTER = "cs.ZREMOVED = 0 AND cs.ZSESSIONTYPE != 3"
 _SOURCE_SELECT = f"""

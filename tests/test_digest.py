@@ -275,9 +275,61 @@ def test_media_digester_creates_short_and_long(tmp_path: Path) -> None:
     assert client.chat.call_count == 2
 
 
-def test_digest_media_tool_registered() -> None:
+def test_digest_media_is_not_an_mcp_tool() -> None:
     from whatsapp_mcp.server import create_server
 
     mcp, _repo = create_server(enable_audit_log=False, enable_search_index=False)
     tools = {t.name for t in mcp._tool_manager.list_tools()}
-    assert "digest_media" in tools
+    assert "digest_media" not in tools
+    assert mcp.media_digester is not None
+
+
+def test_scan_once_digests_a_new_file_then_skips_it(tmp_path: Path, monkeypatch) -> None:
+    media = tmp_path / "note.png"
+    media.write_bytes(b"png")
+    repo = MagicMock()
+    repo.list_local_media_message_ids.return_value = [7]
+    repo.get_media.return_value = MediaAttachment(
+        message_id=7,
+        chat_id=1,
+        chat_name="Test",
+        message_type="image",
+        timestamp="2026-01-01T00:00:00+00:00",
+        sender_name="Alice",
+        caption=None,
+        status="ok",
+        mime_type="image/png",
+        filename="note.png",
+        size_bytes=3,
+        data=media.read_bytes(),
+        is_thumbnail=False,
+        full_media_downloaded=True,
+    )
+    client = MagicMock(spec=OpenRouterClient)
+    client.configured = True
+    client.chat.return_value = ChatCompletionResult(
+        text=json.dumps(
+            {
+                "short": {"kind": "image", "title": "Note", "what_it_is": "A note", "key_points": [], "entities": [], "numbers": []},
+                "long": {"kind": "image", "title": "Note detail", "what_it_is": "A longer note", "key_points": ["a"], "entities": [], "numbers": []},
+            }
+        ),
+        model="meta/muse-ember-1.1:free",
+        tokens_in=10,
+        tokens_out=10,
+        cost_usd=0.0,
+        latency_ms=1.0,
+    )
+    monkeypatch.delenv("WHATSAPP_MCP_DIGEST_BACKGROUND", raising=False)
+    digester = MediaDigester(
+        repo,
+        client=client,
+        config=DigestConfig(model="meta/muse-ember-1.1:free", db_path=tmp_path / "d.sqlite", lookback_hours=48),
+        store=DigestStore(tmp_path / "d.sqlite"),
+    )
+    first = digester.scan_once()
+    assert first["status"] == "digested"
+    assert first["message_id"] == 7
+    second = digester.scan_once()
+    assert second["status"] == "idle"
+    assert client.chat.call_count == 1

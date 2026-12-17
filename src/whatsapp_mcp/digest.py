@@ -13,21 +13,42 @@ import logging
 import os
 import re
 import sqlite3
+import threading
 import time
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from whatsapp_mcp.db import WhatsAppRepository, is_text_mime
+from whatsapp_mcp.db import APPLE_EPOCH_OFFSET, WhatsAppRepository, is_text_mime
 from whatsapp_mcp.media_urls import sha256_bytes, sha256_file
+from whatsapp_mcp.limits import (
+    DIGEST_AUDIO_TIMEOUT_S,
+    DIGEST_FAIL_BACKOFF_S,
+    DIGEST_LONG_MAX_TOKENS,
+    DIGEST_LOOKBACK_HOURS_DEFAULT,
+    DIGEST_LOOKBACK_HOURS_MAX,
+    DIGEST_LOOKBACK_HOURS_MIN,
+    DIGEST_MAX_BYTES,
+    DIGEST_MIN_BYTES,
+    DIGEST_RETRY_BACKOFF_S,
+    DIGEST_SCAN_INTERVAL_S,
+    DIGEST_SCAN_LIMIT,
+    DIGEST_SHORT_WORDS_DEFAULT,
+    DIGEST_SHORT_WORDS_MAX,
+    DIGEST_SHORT_WORDS_MIN,
+    DIGEST_START_DELAY_S,
+    DIGEST_TEXT_MAX_CHARS,
+    DIGEST_TIMEOUT_S_DEFAULT,
+    DIGEST_TIMEOUT_S_MIN,
+)
 from whatsapp_mcp.openrouter import DEFAULT_DIGEST_MODEL, OpenRouterClient, OpenRouterError
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_DIGEST_DB_PATH = Path("~/.config/whatsapp-mcp/digests.sqlite").expanduser()
-DEFAULT_SHORT_WORDS = 100
-DEFAULT_MAX_BYTES = 20 * 1024 * 1024  # 20 MiB — same ceiling AllAlong uses for media digests
+DEFAULT_SHORT_WORDS = DIGEST_SHORT_WORDS_DEFAULT
+DEFAULT_MAX_BYTES = DIGEST_MAX_BYTES
 
 _IMAGE_MIMES = {
     "image/jpeg",
@@ -68,6 +89,7 @@ class DigestConfig:
     max_bytes: int = DEFAULT_MAX_BYTES
     db_path: Path = DEFAULT_DIGEST_DB_PATH
     timeout_s: float = 90.0
+    lookback_hours: float = 48.0
 
     @classmethod
     def from_env(cls) -> DigestConfig:
@@ -75,23 +97,25 @@ class DigestConfig:
         if os.environ.get("WHATSAPP_MCP_DIGEST_SHORT_WORDS"):
             short_words = int(os.environ["WHATSAPP_MCP_DIGEST_SHORT_WORDS"])
         elif os.environ.get("WHATSAPP_MCP_DIGEST_TARGET_TOKENS"):
-            short_words = max(40, int(int(os.environ["WHATSAPP_MCP_DIGEST_TARGET_TOKENS"]) / 1.3))
+            short_words = max(DIGEST_SHORT_WORDS_MIN, int(int(os.environ["WHATSAPP_MCP_DIGEST_TARGET_TOKENS"]) / 1.3))
         else:
             short_words = DEFAULT_SHORT_WORDS
         max_bytes = int(os.environ.get("WHATSAPP_MCP_DIGEST_MAX_BYTES") or DEFAULT_MAX_BYTES)
         model = (os.environ.get("WHATSAPP_MCP_DIGEST_MODEL") or DEFAULT_DIGEST_MODEL).strip()
         db = os.environ.get("WHATSAPP_MCP_DIGEST_DB")
-        timeout = float(os.environ.get("WHATSAPP_MCP_DIGEST_TIMEOUT_S") or "90")
+        timeout = float(os.environ.get("WHATSAPP_MCP_DIGEST_TIMEOUT_S") or DIGEST_TIMEOUT_S_DEFAULT)
+        lookback = float(os.environ.get("WHATSAPP_MCP_DIGEST_LOOKBACK_HOURS") or DIGEST_LOOKBACK_HOURS_DEFAULT)
         path = Path(db).expanduser() if db else DEFAULT_DIGEST_DB_PATH
         audit_env = os.environ.get("WHATSAPP_MCP_AUDIT_LOG_DB")
         if db is None and audit_env:
             path = Path(audit_env).expanduser().parent / "digests.sqlite"
         return cls(
             model=model or DEFAULT_DIGEST_MODEL,
-            short_words=max(40, min(short_words, 500)),
-            max_bytes=max(64 * 1024, max_bytes),
+            short_words=max(DIGEST_SHORT_WORDS_MIN, min(short_words, DIGEST_SHORT_WORDS_MAX)),
+            max_bytes=max(DIGEST_MIN_BYTES, max_bytes),
             db_path=path,
-            timeout_s=max(15.0, timeout),
+            timeout_s=max(DIGEST_TIMEOUT_S_MIN, timeout),
+            lookback_hours=max(DIGEST_LOOKBACK_HOURS_MIN, min(lookback, DIGEST_LOOKBACK_HOURS_MAX)),
         )
 
 
@@ -207,7 +231,7 @@ def _media_rules(kind: DigestKind) -> str:
     }.get(kind, "- Stay factual.")
 
 
-def build_system_prompt(*, kind: DigestKind, short_words: int) -> str:
+def build_system_prompt(*, kind: DigestKind, short_words: int, long_max_tokens: int = DIGEST_LONG_MAX_TOKENS) -> str:
     kind_hint = _kind_hint(kind)
     rules = _media_rules(kind)
     field_schema = f"""{{
@@ -228,7 +252,7 @@ Return ONLY a single JSON object matching this exact schema (no markdown fences,
 Rules:
 {rules}
 - ``short``: compact — about {short_words} words total across all short fields (title, what_it_is, key_points, entities, numbers). Prefer 3-5 key_points.
-- ``long``: detailed — no length limit. Cover substance thoroughly (OCR/transcript content, structure, notable details). Prefer 6-12 key_points when the material warrants it.
+- ``long``: detailed. No word cap. Use the remaining room in a {long_max_tokens}-token reply after the short digest. Cover substance thoroughly (OCR/transcript content, structure, notable details). Prefer 6-12 key_points when the material warrants it.
 - Both short and long must be faithful; do not invent unseen or unheard details."""
 
 
@@ -370,6 +394,17 @@ class DigestStore:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS digests_message_id ON digests(message_id)"
                 )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS digest_skips (
+                    message_id INTEGER NOT NULL,
+                    model TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    retry_after REAL,
+                    PRIMARY KEY (message_id, model)
+                )
+                """
+            )
             conn.commit()
         try:
             os.chmod(self.db_path, 0o600)
@@ -499,6 +534,45 @@ class DigestStore:
             )
             conn.commit()
 
+    def active_skips(self, message_ids: list[int], *, model: str) -> set[int]:
+        """Message ids that should not be retried yet (permanent, or backoff still running)."""
+        ids = [int(i) for i in message_ids if i is not None]
+        if not ids:
+            return set()
+        placeholders = ",".join("?" * len(ids))
+        now = time.time()
+        with closing(self._connect()) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT message_id FROM digest_skips
+                WHERE model = ? AND message_id IN ({placeholders})
+                  AND (retry_after IS NULL OR retry_after > ?)
+                """,
+                [model, *ids, now],
+            ).fetchall()
+        return {int(row["message_id"]) for row in rows}
+
+    def skip(
+        self,
+        message_id: int,
+        model: str,
+        reason: str,
+        *,
+        retry_after: float | None,
+    ) -> None:
+        with closing(self._connect()) as conn:
+            conn.execute(
+                """
+                INSERT INTO digest_skips(message_id, model, reason, retry_after)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(message_id, model) DO UPDATE SET
+                    reason = excluded.reason,
+                    retry_after = excluded.retry_after
+                """,
+                (int(message_id), model, reason, retry_after),
+            )
+            conn.commit()
+
 
 class MediaDigester:
     """Digest a WhatsApp attachment through OpenRouter using AllAlong's digester pattern."""
@@ -515,6 +589,8 @@ class MediaDigester:
         self.config = config or DigestConfig.from_env()
         self.client = client or OpenRouterClient()
         self.store = store or DigestStore(self.config.db_path)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
 
     def lookup(self, message_id: int) -> dict[str, Any] | None:
         return self.store.get_by_message_id(message_id, model=self.config.model)
@@ -570,7 +646,7 @@ class MediaDigester:
         model: str | None = None,
     ) -> dict[str, Any]:
         cfg = self.config
-        words = max(40, min(int(short_words if short_words is not None else cfg.short_words), 500))
+        words = max(DIGEST_SHORT_WORDS_MIN, min(int(short_words if short_words is not None else cfg.short_words), DIGEST_SHORT_WORDS_MAX))
         model_id = (model or cfg.model).strip() or DEFAULT_DIGEST_MODEL
 
         attachment = self.repo.get_media(
@@ -685,10 +761,10 @@ class MediaDigester:
                 result = self.client.chat(
                     model=model_id,
                     messages=messages,
-                    max_tokens=max(4000, words * 8),
+                    max_tokens=DIGEST_LONG_MAX_TOKENS,
                     temperature=0.1,
                     json_mode=True,
-                    timeout_s=cfg.timeout_s if kind == "text" else max(cfg.timeout_s, 120.0),
+                    timeout_s=cfg.timeout_s if kind == "text" else max(cfg.timeout_s, DIGEST_AUDIO_TIMEOUT_S),
                     provider_order=provider_order,
                     reasoning_effort="minimal",
                 )
@@ -788,7 +864,7 @@ class MediaDigester:
                     text = loaded.data.decode("utf-8", errors="replace")
             if not text or not text.strip():
                 raise ValueError("No extractable text in this document.")
-            max_chars = 350_000
+            max_chars = DIGEST_TEXT_MAX_CHARS
             if len(text) > max_chars:
                 text = text[:max_chars] + "\n\n[truncated for digest]"
             return {
@@ -861,7 +937,7 @@ class MediaDigester:
         transcript = self.client.transcribe(
             audio_b64=base64.b64encode(data).decode("ascii"),
             audio_format=fmt,
-            timeout_s=max(self.config.timeout_s, 120.0),
+            timeout_s=max(self.config.timeout_s, DIGEST_AUDIO_TIMEOUT_S),
         )
         header_focus = f"\nFocus: {focus.strip()}" if focus and focus.strip() else ""
         text = f"[Transcribed via OpenRouter STT]\n\n{transcript}{header_focus}"
@@ -874,6 +950,79 @@ class MediaDigester:
             text_content=text,
             focus=focus,
         )
+
+    def scan_once(self) -> dict[str, Any]:
+        """Digest one new local attachment in the lookback window. Both short and long are cached together."""
+        if not self._background_enabled():
+            return {"status": "disabled"}
+        if not self.client.configured:
+            return {"status": "disabled", "reason": "no_api_key"}
+        after_apple = time.time() - (self.config.lookback_hours * 3600.0) - APPLE_EPOCH_OFFSET
+        try:
+            ids = self.repo.list_local_media_message_ids(after_apple=after_apple, limit=DIGEST_SCAN_LIMIT)
+        except Exception:
+            logger.warning("Digest scan could not read ChatStorage", exc_info=True)
+            return {"status": "error"}
+        if not ids:
+            return {"status": "idle"}
+        model = self.config.model
+        have = self.store.get_many_by_message_ids(ids, model=model)
+        skipped = self.store.active_skips(ids, model=model)
+        for message_id in ids:
+            if message_id in have or message_id in skipped:
+                continue
+            try:
+                result = self.digest(message_id)
+            except Exception as exc:
+                self.store.skip(message_id, model, "error", retry_after=time.time() + DIGEST_FAIL_BACKOFF_S)
+                logger.warning("Background digest failed for message_id=%s: %s", message_id, exc)
+                return {"status": "error", "message_id": message_id}
+            status = str(result.get("status") or "")
+            if status in {"digested", "cached"}:
+                logger.info("Background digest %s message_id=%s", status, message_id)
+                return {"status": status, "message_id": message_id}
+            if status == "failed":
+                self.store.skip(message_id, model, "failed", retry_after=time.time() + DIGEST_FAIL_BACKOFF_S)
+                return {"status": "failed", "message_id": message_id, "error": result.get("error")}
+            if status in {"unsupported", "too_large", "no_media"}:
+                self.store.skip(message_id, model, status, retry_after=None)
+                continue
+            self.store.skip(message_id, model, status or "retry", retry_after=time.time() + DIGEST_RETRY_BACKOFF_S)
+            continue
+        return {"status": "idle"}
+
+    def start_background(self, *, interval: float = DIGEST_SCAN_INTERVAL_S) -> None:
+        """Keep short+long digests warm for media that lands in WhatsApp Desktop."""
+        if not self._background_enabled():
+            logger.info("Background digests disabled (WHATSAPP_MCP_DIGEST_BACKGROUND)")
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+
+        def _run() -> None:
+            if self._stop.wait(DIGEST_START_DELAY_S):
+                return
+            while not self._stop.is_set():
+                try:
+                    self.scan_once()
+                except Exception:
+                    logger.warning("Digest background tick failed", exc_info=True)
+                self._stop.wait(interval)
+
+        self._thread = threading.Thread(target=_run, name="whatsapp-mcp-digest", daemon=True)
+        self._thread.start()
+
+    def stop_background(self, timeout: float = 5.0) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+            self._thread = None
+
+    @staticmethod
+    def _background_enabled() -> bool:
+        raw = os.environ.get("WHATSAPP_MCP_DIGEST_BACKGROUND", "1").strip().lower()
+        return raw not in {"0", "false", "no", "off"}
 
 
 def _looks_like_audio_modality_error(message: str) -> bool:

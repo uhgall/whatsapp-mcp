@@ -29,6 +29,16 @@ from mcp.types import (
 )
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from whatsapp_mcp.limits import (
+    AUDIT_EXPORT_DEFAULT,
+    AUDIT_EXPORT_MAX,
+    AUDIT_GALLERY_DEFAULT,
+    AUDIT_GALLERY_MAX,
+    AUDIT_LIST_DEFAULT,
+    AUDIT_LIST_MAX,
+    AUDIT_STORED_RESPONSE_CHARS,
+)
+
 if TYPE_CHECKING:
     from mcp.server.mcpserver import Context
 
@@ -37,7 +47,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_AUDIT_LOG_PATH = Path("~/.config/whatsapp-mcp/audit_log.sqlite").expanduser()
-MAX_STORED_RESPONSE_CHARS = 131_072  # 128 KiB JSON cap per event
+MAX_STORED_RESPONSE_CHARS = AUDIT_STORED_RESPONSE_CHARS
 MAX_SNIFF_BODY_BYTES = 16_384  # Only peek tiny JSON-RPC initialize bodies
 
 # Friendly display names for known AI clients / User-Agents / redirect hosts / media proxies
@@ -932,10 +942,10 @@ class AuditLogger:
         query: str | None = None,
         hours: float | None = None,
         media_only: bool = False,
-        limit: int = 50,
+        limit: int = AUDIT_LIST_DEFAULT,
         offset: int = 0,
     ) -> dict[str, Any]:
-        limit = max(1, min(int(limit), 250))
+        limit = max(1, min(int(limit), AUDIT_LIST_MAX))
         offset = max(0, int(offset))
         where: list[str] = []
         params: list[Any] = []
@@ -1509,7 +1519,7 @@ class AuditLogger:
         hours: float | None = None,
         query: str | None = None,
         media_type: str | None = None,
-        limit: int = 24,
+        limit: int = AUDIT_GALLERY_DEFAULT,
         offset: int = 0,
     ) -> dict[str, Any]:
         """Aggregate accessed media deduplicated by content_hash (falling back to message_id)."""
@@ -1679,7 +1689,7 @@ class AuditLogger:
             page = items[eff_offset:]
             eff_limit = len(page)
         else:
-            eff_limit = min(raw_limit, 500)
+            eff_limit = min(raw_limit, AUDIT_GALLERY_MAX)
             page = items[eff_offset : eff_offset + eff_limit]
 
         return {
@@ -1692,7 +1702,7 @@ class AuditLogger:
             "has_more": (eff_offset + len(page)) < total,
         }
 
-    def export_events(self, *, hours: float | None = None, limit: int = 5000) -> list[dict[str, Any]]:
+    def export_events(self, *, hours: float | None = None, limit: int = AUDIT_EXPORT_DEFAULT) -> list[dict[str, Any]]:
         where_sql = ""
         params: list[Any] = []
         if hours is not None and hours > 0:
@@ -1701,7 +1711,7 @@ class AuditLogger:
         with self._connect() as conn:
             rows = conn.execute(
                 f"SELECT * FROM audit_events {where_sql} ORDER BY timestamp DESC, id DESC LIMIT ?",
-                [*params, max(1, min(limit, 20_000))],
+                [*params, max(1, min(limit, AUDIT_EXPORT_MAX))],
             ).fetchall()
         return [self._row_to_event(r) for r in rows]
 

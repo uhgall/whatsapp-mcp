@@ -59,6 +59,35 @@ from whatsapp_mcp.db import (
     resize_image_for_preview,
 )
 from whatsapp_mcp.instructions import load_agent_instructions
+from whatsapp_mcp.limits import (
+    ALT_TEXT_MAX_CHARS,
+    CHATS_DEFAULT,
+    CHATS_MAX,
+    CHATS_MIN,
+    CONTACTS_DEFAULT,
+    CONTACTS_MAX,
+    CONTACTS_MIN,
+    CONTEXT_DEFAULT,
+    CONTEXT_MAX,
+    CONTEXT_MIN,
+    MESSAGES_DEFAULT,
+    MESSAGES_MAX,
+    MESSAGES_MIN,
+    RECENT_HOURS_DEFAULT,
+    RECENT_HOURS_MAX,
+    RECENT_HOURS_MIN,
+    RECENT_LIMIT_DEFAULT,
+    RECENT_LIMIT_MAX,
+    RECENT_LIMIT_MIN,
+    RESOURCE_CHATS_LIMIT,
+    SEARCH_DEFAULT,
+    SEARCH_MAX,
+    SEARCH_MIN,
+    RESOURCE_STATS_TOP_CHATS,
+    STATS_TOP_CHATS_DEFAULT,
+    STATS_TOP_CHATS_MAX,
+    STATS_TOP_CHATS_MIN,
+)
 from whatsapp_mcp.ui_assets import static_asset
 from whatsapp_mcp.media_urls import (
     MediaURLSigner,
@@ -645,17 +674,17 @@ def create_server(
         chat_type: str = "all",
         include_archived: bool = True,
         only_unread: bool = False,
-        limit: int = 25,
+        limit: int = CHATS_DEFAULT,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """List WhatsApp conversations ordered by most recent message date.
+        f"""List WhatsApp conversations ordered by most recent message date.
 
         Args:
             query: Optional search filter matching chat name, contact name, phone number, or JID.
             chat_type: Filter by type: "all" (excludes status updates), "direct", "group", "community", "channel", "broadcast", or "status".
             include_archived: Whether to include archived chats (default True).
             only_unread: If True, return only chats with unread messages.
-            limit: Maximum chats to return (1-100, default 25).
+            limit: Maximum chats to return ({CHATS_MIN}-{CHATS_MAX}, default {CHATS_DEFAULT}).
             offset: Pagination offset (default 0).
         """
         return repo.list_chats(
@@ -684,7 +713,7 @@ def create_server(
     def get_messages(
         chat_id: int | None = None,
         jid: str | None = None,
-        limit: int = 50,
+        limit: int = MESSAGES_DEFAULT,
         offset: int = 0,
         after: str | None = None,
         before: str | None = None,
@@ -692,12 +721,12 @@ def create_server(
         include_system: bool = False,
         oldest_first: bool = False,
     ) -> dict[str, Any]:
-        """Read messages from a specific WhatsApp chat (returned in chronological order).
+        f"""Read messages from a specific WhatsApp chat (returned in chronological order).
 
         Args:
             chat_id: Numeric chat_id from list_chats.
             jid: WhatsApp JID (alternative to chat_id).
-            limit: Number of messages to return (1-200, default 50).
+            limit: Number of messages to return ({MESSAGES_MIN}-{MESSAGES_MAX}, default {MESSAGES_DEFAULT}).
             offset: Pagination offset. When oldest_first=False, offset=0 gets the newest messages and larger offsets page backward in time.
             after: Only include messages on or after this ISO-8601 date/timestamp (e.g. "2026-11-01" or "2026-11-01T10:00:00Z").
             before: Only include messages on or before this ISO-8601 date/timestamp (date-only includes the entire day).
@@ -731,10 +760,10 @@ def create_server(
         exact_phrase: bool = False,
         mode: str = "auto",
         sort: str = "recent",
-        limit: int = 30,
+        limit: int = SEARCH_DEFAULT,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """Search WhatsApp messages (text and media captions) across all chats or within one chat.
+        f"""Search WhatsApp messages (text and media captions) across all chats or within one chat.
 
         Default ``mode=auto`` uses a local full-text index: each term matches whole words or word
         prefixes ("invoic" finds "invoice"). Use ``mode="like"`` for exhaustive substring matching
@@ -753,7 +782,7 @@ def create_server(
             exact_phrase: If True, match `query` as one phrase instead of matching all space-separated words.
             mode: "auto" (full-text index; falls back to LIKE while the index is building) or "like" (substring).
             sort: "recent" (default, newest first) or "relevance" (BM25 ranking; full-text mode only).
-            limit: Maximum results to return (1-100, default 30).
+            limit: Maximum results to return ({SEARCH_MIN}-{SEARCH_MAX}, default {SEARCH_DEFAULT}).
             offset: Pagination offset (default 0).
         """
         result = repo.search_messages(
@@ -776,18 +805,18 @@ def create_server(
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def get_message_context(
         message_id: int,
-        before_count: int = 10,
-        after_count: int = 10,
+        before_count: int = CONTEXT_DEFAULT,
+        after_count: int = CONTEXT_DEFAULT,
         include_system: bool = False,
     ) -> dict[str, Any]:
-        """Get surrounding messages immediately before and after a specific message_id in its chat.
+        f"""Get surrounding messages immediately before and after a specific message_id in its chat.
 
         Useful after finding a message via `search_messages` to read the surrounding conversation.
 
         Args:
             message_id: The message_id to center the context window around.
-            before_count: Number of preceding messages to include (0-50, default 10).
-            after_count: Number of following messages to include (0-50, default 10).
+            before_count: Number of preceding messages to include ({CONTEXT_MIN}-{CONTEXT_MAX}, default {CONTEXT_DEFAULT}).
+            after_count: Number of following messages to include ({CONTEXT_MIN}-{CONTEXT_MAX}, default {CONTEXT_DEFAULT}).
             include_system: Include system/group notices (default False).
         """
         result = repo.get_message_context(
@@ -801,30 +830,30 @@ def create_server(
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def search_contacts(
         query: str = "",
-        limit: int = 25,
+        limit: int = CONTACTS_DEFAULT,
     ) -> dict[str, Any]:
-        """Search WhatsApp contacts by name, business name, push name, phone number, or JID/LID.
+        f"""Search WhatsApp contacts by name, business name, push name, phone number, or JID/LID.
 
         Args:
             query: Search string (leave empty to list top contacts).
-            limit: Maximum contacts to return (1-100, default 25).
+            limit: Maximum contacts to return ({CONTACTS_MIN}-{CONTACTS_MAX}, default {CONTACTS_DEFAULT}).
         """
         return repo.search_contacts(query=query, limit=limit)
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def get_recent_activity(
-        hours: float = 24.0,
+        hours: float = RECENT_HOURS_DEFAULT,
         unread_only: bool = False,
         include_system: bool = False,
-        limit: int = 100,
+        limit: int = RECENT_LIMIT_DEFAULT,
     ) -> dict[str, Any]:
-        """Get recent WhatsApp messages across all chats from the past N hours, grouped by chat.
+        f"""Get recent WhatsApp messages across all chats from the past N hours, grouped by chat.
 
         Args:
-            hours: Lookback window in hours (0.1-720, default 24).
+            hours: Lookback window in hours ({RECENT_HOURS_MIN}-{RECENT_HOURS_MAX:g}, default {RECENT_HOURS_DEFAULT:g}).
             unread_only: If True, only include chats with unread messages.
             include_system: Include system/group notices (default False).
-            limit: Maximum total messages to return across all chats (1-250, default 100).
+            limit: Maximum total messages to return across all chats ({RECENT_LIMIT_MIN}-{RECENT_LIMIT_MAX}, default {RECENT_LIMIT_DEFAULT}).
         """
         result = repo.get_recent_activity(
             hours=hours,
@@ -836,54 +865,18 @@ def create_server(
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def get_stats(
-        top_chats: int = 10,
+        top_chats: int = STATS_TOP_CHATS_DEFAULT,
         after: str | None = None,
         before: str | None = None,
     ) -> dict[str, Any]:
-        """Get high-level WhatsApp database statistics and most active chats.
+        f"""Get high-level WhatsApp database statistics and most active chats.
 
         Args:
-            top_chats: Number of most active chats to include (0-50, default 10).
+            top_chats: Number of most active chats to include ({STATS_TOP_CHATS_MIN}-{STATS_TOP_CHATS_MAX}, default {STATS_TOP_CHATS_DEFAULT}).
             after: Optional ISO-8601 start date for message counts and top chats.
             before: Optional ISO-8601 end date for message counts and top chats.
         """
         return repo.get_stats(top_chats=top_chats, after=after, before=before)
-
-    @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-    def digest_media(
-        message_id: int,
-        short_words: int | None = None,
-        force: bool = False,
-        focus: str | None = None,
-    ) -> dict[str, Any]:
-        """Create short + detailed digests of a WhatsApp attachment (image, video, audio/voice note, PDF, or document).
-
-        Uses OpenRouter with the same digester approach as AllAlong (default model ``meta/muse-ember-1.1:free``).
-        One call returns both:
-        - ``short`` (~100 words by default; see ``short_words`` / WHATSAPP_MCP_DIGEST_SHORT_WORDS)
-        - ``long`` (detailed, no length cap)
-
-        After caching, ``short`` is attached automatically as ``media.digest`` on message tools,
-        and ``long`` as ``media.digest_detail`` on ``search_messages`` hits — so agents usually
-        do not need to call this tool again.
-
-        Requires ``OPENROUTER_API_KEY`` in the environment / ``local/.env``.
-
-        Args:
-            message_id: Numeric message_id from get_messages / search_messages / get_recent_activity.
-            short_words: Soft word budget for the short digest (default from WHATSAPP_MCP_DIGEST_SHORT_WORDS, usually 100).
-            force: If True, ignore the cache and regenerate.
-            focus: Optional extra instruction (e.g. "extract the invoice total and due date").
-        """
-        try:
-            return digester.digest(
-                message_id,
-                short_words=short_words,
-                force=force,
-                focus=focus,
-            )
-        except Exception as exc:
-            raise ToolError(str(exc)) from exc
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     def get_media(
@@ -896,7 +889,7 @@ def create_server(
         original_resolution: bool = False,
         include_image_content: bool = True,
     ) -> list[ContentBlock]:
-        """Read a locally stored WhatsApp media attachment or thumbnail for a message.
+        f"""Read a locally stored WhatsApp media attachment or thumbnail for a message.
 
         Returns metadata JSON (including a persistent signed `media_url` in HTTP mode and a
         `display_hint`) plus the attachment payload:
@@ -918,9 +911,9 @@ def create_server(
             message_id: Numeric message_id from get_messages, search_messages, get_message_context, or get_recent_activity.
             thumbnail: If True, return the local thumbnail preview instead of the full media file (useful for videos or large files).
             allow_thumbnail_fallback: If True (default) and the full file is not downloaded locally, return the local thumbnail preview if available.
-            max_bytes: Maximum file size in bytes to inline via base64 (default 5 MiB, max 20 MiB). Larger files still receive a streamable `media_url` in HTTP mode.
+            max_bytes: Maximum file size in bytes to inline via base64 (default {DEFAULT_MAX_MEDIA_BYTES}, max {HARD_MAX_MEDIA_BYTES}). Larger files still receive a streamable `media_url` in HTTP mode.
             include_binary_base64: If True (default), include a base64 EmbeddedResource for non-image/non-audio binary files (PDF, Office docs, video, etc.). Set False to return metadata and extracted text only.
-            max_dimension: Max pixel dimension for the inline ImageContent vision preview (default 1280). Set 0 or original_resolution=True to disable resizing.
+            max_dimension: Max pixel dimension for the inline ImageContent vision preview (default {DEFAULT_INLINE_MAX_DIMENSION}). Set 0 or original_resolution=True to disable resizing.
             original_resolution: If True, return full untouched original bytes in ImageContent instead of a resized vision preview (useful for reading tiny text/receipts).
             include_image_content: If True (default), include ImageContent so the model can see the image. Set False to return only metadata and `media_url`.
         """
@@ -1025,7 +1018,7 @@ def create_server(
 
         # Attach unambiguous display instructions so models show photos on the FIRST turn
         if attachment.status == "ok" or media_url:
-            alt_text = (attachment.caption or attachment.filename or "WhatsApp photo").replace("]", ")").strip()[:80]
+            alt_text = (attachment.caption or attachment.filename or "WhatsApp photo").replace("]", ")").strip()[:ALT_TEXT_MAX_CHARS]
             if is_inline_image:
                 if media_url:
                     meta["display_hint"] = (
@@ -1105,13 +1098,13 @@ def create_server(
 
     @mcp.resource("whatsapp://chats", mime_type="application/json")
     def resource_recent_chats() -> str:
-        """Top 50 most recently active WhatsApp conversations."""
-        return json.dumps(repo.list_chats(limit=50), indent=2, ensure_ascii=False)
+        f"""Top {RESOURCE_CHATS_LIMIT} most recently active WhatsApp conversations."""
+        return json.dumps(repo.list_chats(limit=RESOURCE_CHATS_LIMIT), indent=2, ensure_ascii=False)
 
     @mcp.resource("whatsapp://stats", mime_type="application/json")
     def resource_stats() -> str:
         """Overview statistics for the local WhatsApp database."""
-        return json.dumps(repo.get_stats(top_chats=15), indent=2, ensure_ascii=False)
+        return json.dumps(repo.get_stats(top_chats=RESOURCE_STATS_TOP_CHATS), indent=2, ensure_ascii=False)
 
     @mcp.resource("whatsapp://media/{message_id}", mime_type="application/octet-stream")
     def resource_media(message_id: str) -> bytes:
@@ -1134,6 +1127,7 @@ def create_server(
             )
         return attachment.data
 
+    mcp.media_digester = digester
     return mcp, repo
 
 

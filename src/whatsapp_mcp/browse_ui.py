@@ -6,7 +6,10 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
+
+import anyio
 
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import TextContent
@@ -14,6 +17,17 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from whatsapp_mcp.audit import AgentIdentity
+from whatsapp_mcp.limits import (
+    BROWSE_CHATS_DEFAULT,
+    BROWSE_TEXT_PREVIEW_CHARS,
+    CONTACTS_DEFAULT,
+    CONTEXT_DEFAULT,
+    DIGEST_SHORT_WORDS_DEFAULT,
+    MESSAGES_DEFAULT,
+    RECENT_HOURS_DEFAULT,
+    RECENT_LIMIT_DEFAULT,
+    SEARCH_DEFAULT,
+)
 from whatsapp_mcp.audit_ui import LOGOUT_FORM, VIEWER_API_HEADERS, VIEWER_HTML_HEADERS, ViewerAuthGuard
 from whatsapp_mcp.media_urls import attachment_response, safe_media_filename
 from whatsapp_mcp.ui_assets import load_page
@@ -45,7 +59,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
                 "default": "all",
             },
             {"name": "only_unread", "label": "Unread only", "type": "checkbox"},
-            {"name": "limit", "label": "Limit", "type": "number", "default": 40},
+            {"name": "limit", "label": "Limit", "type": "number", "default": BROWSE_CHATS_DEFAULT},
         ],
     },
     {
@@ -54,7 +68,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "blurb": "Load messages for one chat.",
         "fields": [
             {"name": "chat_id", "label": "Chat ID", "type": "number", "required": True},
-            {"name": "limit", "label": "Limit", "type": "number", "default": 50},
+            {"name": "limit", "label": "Limit", "type": "number", "default": MESSAGES_DEFAULT},
             {"name": "offset", "label": "Offset", "type": "number", "default": 0},
             {"name": "after", "label": "After (ISO date)", "type": "text"},
             {"name": "before", "label": "Before (ISO date)", "type": "text"},
@@ -78,7 +92,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
             {"name": "before", "label": "Before", "type": "text"},
             {"name": "message_type", "label": "Type", "type": "text"},
             {"name": "starred_only", "label": "Starred only", "type": "checkbox"},
-            {"name": "limit", "label": "Limit", "type": "number", "default": 30},
+            {"name": "limit", "label": "Limit", "type": "number", "default": SEARCH_DEFAULT},
         ],
     },
     {
@@ -87,8 +101,8 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "blurb": "Show the few messages before and after one message_id (same chat).",
         "fields": [
             {"name": "message_id", "label": "Message ID", "type": "number", "required": True},
-            {"name": "before_count", "label": "Before", "type": "number", "default": 10},
-            {"name": "after_count", "label": "After", "type": "number", "default": 10},
+            {"name": "before_count", "label": "Before", "type": "number", "default": CONTEXT_DEFAULT},
+            {"name": "after_count", "label": "After", "type": "number", "default": CONTEXT_DEFAULT},
             {"name": "include_system", "label": "Include system", "type": "checkbox"},
         ],
     },
@@ -98,7 +112,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "blurb": "Find people by name, phone, or JID.",
         "fields": [
             {"name": "query", "label": "Query", "type": "text"},
-            {"name": "limit", "label": "Limit", "type": "number", "default": 25},
+            {"name": "limit", "label": "Limit", "type": "number", "default": CONTACTS_DEFAULT},
         ],
     },
     {
@@ -115,16 +129,10 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "label": "Recent activity",
         "blurb": "Cross-chat digest for the last N hours.",
         "fields": [
-            {"name": "hours", "label": "Hours", "type": "number", "default": 24},
+            {"name": "hours", "label": "Hours", "type": "number", "default": RECENT_HOURS_DEFAULT},
             {"name": "unread_only", "label": "Unread only", "type": "checkbox"},
-            {"name": "limit", "label": "Limit", "type": "number", "default": 100},
+            {"name": "limit", "label": "Limit", "type": "number", "default": RECENT_LIMIT_DEFAULT},
         ],
-    },
-    {
-        "id": "get_stats",
-        "label": "Stats",
-        "blurb": "Totals and top chats.",
-        "fields": [{"name": "top_chats", "label": "Top chats", "type": "number", "default": 10}],
     },
     {
         "id": "get_media",
@@ -141,7 +149,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "blurb": "Summarize an attachment via OpenRouter (image, video, audio, PDF, docs).",
         "fields": [
             {"name": "message_id", "label": "Message ID", "type": "number", "required": True},
-            {"name": "short_words", "label": "Short digest words", "type": "number", "default": 100},
+            {"name": "short_words", "label": "Short digest words", "type": "number", "default": DIGEST_SHORT_WORDS_DEFAULT},
             {"name": "focus", "label": "Focus (optional)", "type": "text"},
             {"name": "force", "label": "Force refresh", "type": "checkbox"},
         ],
@@ -149,7 +157,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
 ]
 
 _CATALOG_BY_ID = {t["id"]: t for t in TOOL_CATALOG}
-_INT_FIELDS = {"limit", "offset", "before_count", "after_count", "top_chats", "short_words"}
+_INT_FIELDS = {"limit", "offset", "before_count", "after_count", "short_words"}
 
 
 def render_browse_html(*, show_logout: bool = False) -> str:
@@ -198,7 +206,7 @@ def _parse_get_media_blocks(blocks: list[Any], message_id: int, thumbnail: bool)
         "download_url": f"/api/browse/media/{message_id}?download=1" + ("&thumbnail=1" if thumbnail else ""),
     }
     if len(texts) > 1:
-        payload["text_content"] = texts[1][:20_000]
+        payload["text_content"] = texts[1][:BROWSE_TEXT_PREVIEW_CHARS]
     if meta.get("note"):
         payload["note"] = meta["note"]
     return payload
@@ -211,6 +219,22 @@ def mcp_tool_runner(mcp: MCPServer) -> ToolRunner:
     """Run tools through the MCP server so browse calls hit the same code path and audit log as agents."""
 
     async def run(name: str, args: dict[str, Any], agent: AgentIdentity) -> Any:
+        # Not an MCP tool. Agents receive cached short/long digests; this button only forces one.
+        if name == "digest_media":
+            digester = getattr(mcp, "media_digester", None)
+            if digester is None:
+                raise ToolError("Digests are not available")
+
+            def _call() -> dict[str, Any]:
+                return digester.digest(
+                    int(args["message_id"]),
+                    short_words=args.get("short_words"),
+                    force=bool(args.get("force")),
+                    focus=args.get("focus"),
+                )
+
+            payload = await anyio.to_thread.run_sync(_call)
+            return SimpleNamespace(is_error=False, structured_content=payload, content=[])
         call_as = getattr(mcp, "call_tool_as", None)
         if call_as is not None:
             return await call_as(name, args, agent=agent)

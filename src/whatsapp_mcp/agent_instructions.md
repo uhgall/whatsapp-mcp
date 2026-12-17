@@ -6,7 +6,9 @@
 
 Read-only access to WhatsApp Desktop on this Mac. Do not claim you can send, edit, delete, or mark messages as read.
 
-Typical flow: get_recent_activity for "what happened lately"; list_chats or search_contacts to find a conversation; get_messages to read it; search_messages then get_message_context when hunting for a keyword. Use get_media only when you need the original attachment (digests are often already attached on message results).
+Typical flow: get_recent_activity for "what happened lately"; list_chats or search_contacts to find a conversation; get_messages to read it; search_messages then get_message_context when hunting for a keyword. Use get_media only when you need the original file.
+
+Images, video, audio, stickers, and documents are digested in the background. media.digest is the short one and is already on message reads. media.digest_detail is the long one and is on search hits. Do not ask for a separate digest.
 
 Data is live from Desktop. Missing items usually mean the phone has not synced them here, or Desktop never downloaded the attachment. Waiting does not download files; ask the user to open the chat in Desktop and tap the attachment.
 

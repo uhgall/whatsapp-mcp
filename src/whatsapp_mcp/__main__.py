@@ -265,6 +265,9 @@ def main(argv: list[str] | None = None) -> None:
 
     if repo.search_index is not None:
         repo.search_index.start_background(repo.chat_db_path)
+    digester = getattr(mcp, "media_digester", None)
+    if digester is not None:
+        digester.start_background()
 
     if args.transport == "stdio":
         mcp.run(transport="stdio")

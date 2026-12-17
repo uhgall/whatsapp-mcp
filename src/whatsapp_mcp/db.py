@@ -21,19 +21,59 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from whatsapp_mcp.limits import (
+    CHATS_DEFAULT,
+    CHATS_MAX,
+    CHATS_MIN,
+    CONTACTS_DEFAULT,
+    CONTACTS_MAX,
+    CONTACTS_MIN,
+    CONTEXT_DEFAULT,
+    CONTEXT_MAX,
+    CONTEXT_MIN,
+    DIGEST_SCAN_LIMIT,
+    DIGEST_SCAN_QUERY_CAP,
+    MEDIA_HARD_MAX_BYTES,
+    MEDIA_INLINE_MAX_BYTES,
+    MEDIA_INLINE_MAX_DIMENSION,
+    MEDIA_INLINE_MIN_BYTES,
+    MEDIA_INLINE_RESIZE_MIN_BYTES,
+    MEDIA_JPEG_QUALITY_MAX,
+    MEDIA_JPEG_QUALITY_MIN,
+    MEDIA_OOXML_MAX_UNCOMPRESSED_BYTES,
+    MEDIA_TEXT_MAX_CHARS,
+    MEDIA_VCARD_PREVIEW_CHARS,
+    MESSAGES_DEFAULT,
+    MESSAGES_MAX,
+    MESSAGES_MIN,
+    RECENT_HOURS_DEFAULT,
+    RECENT_HOURS_MAX,
+    RECENT_HOURS_MIN,
+    RECENT_LIMIT_DEFAULT,
+    RECENT_LIMIT_MAX,
+    RECENT_LIMIT_MIN,
+    SEARCH_DEFAULT,
+    SEARCH_MAX,
+    SEARCH_MIN,
+    STATS_TOP_CHATS_DEFAULT,
+    STATS_TOP_CHATS_MAX,
+    STATS_TOP_CHATS_MIN,
+)
+
 logger = logging.getLogger(__name__)
 
 # Apple CoreData epoch starts at 2001-01-01T00:00:00Z
 APPLE_EPOCH_OFFSET = 978307200
 
-DEFAULT_MAX_MEDIA_BYTES = 5 * 1024 * 1024  # 5 MiB
 # Ceiling for bytes held in memory and base64-inlined into MCP tool/resource responses
 # (base64 adds ~33%). HTTP routes stream files from disk instead and are not bound by this.
-HARD_MAX_MEDIA_BYTES = 20 * 1024 * 1024  # 20 MiB
-MAX_TEXT_MEDIA_CHARS = 200_000
-MAX_OOXML_UNCOMPRESSED_BYTES = 10 * 1024 * 1024
-DEFAULT_INLINE_MAX_DIMENSION = 1280
-INLINE_RESIZE_MIN_BYTES = 350_000
+# Numbers live in limits.py; these names stay for existing imports.
+DEFAULT_MAX_MEDIA_BYTES = MEDIA_INLINE_MAX_BYTES
+HARD_MAX_MEDIA_BYTES = MEDIA_HARD_MAX_BYTES
+MAX_TEXT_MEDIA_CHARS = MEDIA_TEXT_MAX_CHARS
+MAX_OOXML_UNCOMPRESSED_BYTES = MEDIA_OOXML_MAX_UNCOMPRESSED_BYTES
+DEFAULT_INLINE_MAX_DIMENSION = MEDIA_INLINE_MAX_DIMENSION
+INLINE_RESIZE_MIN_BYTES = MEDIA_INLINE_RESIZE_MIN_BYTES
 
 INLINE_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 RESIZABLE_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
@@ -235,6 +275,8 @@ _HEX_HASH_RE = re.compile(r"^[0-9a-fA-F]{32,64}$")
 
 # Message types that normally carry a file attachment in WhatsApp Desktop.
 ATTACHMENT_MESSAGE_TYPE_CODES = frozenset({1, 2, 3, 7, 8, 11, 15})
+# Types a background digest can actually summarize (files on disk, not link previews).
+DIGESTABLE_MESSAGE_TYPE_CODES = (1, 2, 3, 8, 11, 15)
 
 MEDIA_NOT_DOWNLOADED_REMEDIATION = (
     "Open this chat in WhatsApp Desktop and click/tap the attachment so Desktop downloads it. "
@@ -431,7 +473,7 @@ def resize_image_for_preview(
                     "jpeg",
                     "-s",
                     "formatOptions",
-                    str(max(40, min(quality, 95))),
+                    str(max(MEDIA_JPEG_QUALITY_MIN, min(quality, MEDIA_JPEG_QUALITY_MAX))),
                     str(in_path),
                     "--out",
                     str(out_path),
@@ -1176,7 +1218,7 @@ class WhatsAppRepository:
         if msg_type_code == 4 and (row["MI_VCARDNAME"] or row["MI_VCARDSTRING"]):
             media["vcard_name"] = row["MI_VCARDNAME"]
             if row["MI_VCARDSTRING"]:
-                media["vcard"] = row["MI_VCARDSTRING"][:500]
+                media["vcard"] = row["MI_VCARDSTRING"][:MEDIA_VCARD_PREVIEW_CHARS]
         if row["MI_URL"] and msg_type_code in (7,):
             media["url"] = row["MI_URL"]
         if media.get("downloaded") is False and msg_type_code in ATTACHMENT_MESSAGE_TYPE_CODES:
@@ -1194,12 +1236,12 @@ class WhatsAppRepository:
         include_archived: bool = True,
         include_hidden: bool = False,
         only_unread: bool = False,
-        limit: int = 25,
+        limit: int = CHATS_DEFAULT,
         offset: int = 0,
     ) -> dict[str, Any]:
         """List chats ordered by most recent message date."""
         self._ensure_contact_cache()
-        limit = max(1, min(limit, 100))
+        limit = max(CHATS_MIN, min(limit, CHATS_MAX))
         offset = max(0, offset)
 
         where: list[str] = ["ZREMOVED = 0"]
@@ -1400,7 +1442,7 @@ class WhatsAppRepository:
         *,
         chat_id: int | None = None,
         jid: str | None = None,
-        limit: int = 50,
+        limit: int = MESSAGES_DEFAULT,
         offset: int = 0,
         after: str | None = None,
         before: str | None = None,
@@ -1410,7 +1452,7 @@ class WhatsAppRepository:
     ) -> dict[str, Any]:
         """Fetch messages from a specific chat, returned in chronological order."""
         self._ensure_contact_cache()
-        limit = max(1, min(limit, 200))
+        limit = max(MESSAGES_MIN, min(limit, MESSAGES_MAX))
         offset = max(0, offset)
 
         with self._connect(self.chat_db_path) as conn:
@@ -1489,7 +1531,7 @@ class WhatsAppRepository:
         exact_phrase: bool = False,
         mode: str = "auto",
         sort: str = "recent",
-        limit: int = 30,
+        limit: int = SEARCH_DEFAULT,
         offset: int = 0,
     ) -> dict[str, Any]:
         """Search messages across all chats or within a specific chat.
@@ -1502,7 +1544,7 @@ class WhatsAppRepository:
         ``sort``: ``recent`` (newest first, default) or ``relevance`` (BM25; FTS only).
         """
         self._ensure_contact_cache()
-        limit = max(1, min(limit, 100))
+        limit = max(SEARCH_MIN, min(limit, SEARCH_MAX))
         offset = max(0, offset)
         mode_norm = (mode or "auto").strip().lower()
         if mode_norm not in {"auto", "fts", "like"}:
@@ -1652,14 +1694,14 @@ class WhatsAppRepository:
         self,
         *,
         message_id: int,
-        before_count: int = 10,
-        after_count: int = 10,
+        before_count: int = CONTEXT_DEFAULT,
+        after_count: int = CONTEXT_DEFAULT,
         include_system: bool = False,
     ) -> dict[str, Any]:
         """Retrieve surrounding messages before and after a specific message_id."""
         self._ensure_contact_cache()
-        before_count = max(0, min(before_count, 50))
-        after_count = max(0, min(after_count, 50))
+        before_count = max(CONTEXT_MIN, min(before_count, CONTEXT_MAX))
+        after_count = max(CONTEXT_MIN, min(after_count, CONTEXT_MAX))
 
         with self._connect(self.chat_db_path) as conn:
             target = conn.execute(
@@ -1752,10 +1794,10 @@ class WhatsAppRepository:
             "messages": messages,
         }
 
-    def search_contacts(self, *, query: str = "", limit: int = 25) -> dict[str, Any]:
+    def search_contacts(self, *, query: str = "", limit: int = CONTACTS_DEFAULT) -> dict[str, Any]:
         """Search contacts across ContactsV2, LID accounts, push names, and direct chats."""
         self._ensure_contact_cache()
-        limit = max(1, min(limit, 100))
+        limit = max(CONTACTS_MIN, min(limit, CONTACTS_MAX))
         q = query.strip().lower()
         q_digits = _digits_only(q)
 
@@ -1836,15 +1878,15 @@ class WhatsAppRepository:
     def get_recent_activity(
         self,
         *,
-        hours: float = 24.0,
+        hours: float = RECENT_HOURS_DEFAULT,
         unread_only: bool = False,
         include_system: bool = False,
-        limit: int = 100,
+        limit: int = RECENT_LIMIT_DEFAULT,
     ) -> dict[str, Any]:
         """Get recent messages across all chats within the past N hours, grouped by chat."""
         self._ensure_contact_cache()
-        hours = max(0.1, min(hours, 24.0 * 30.0))
-        limit = max(1, min(limit, 250))
+        hours = max(RECENT_HOURS_MIN, min(hours, RECENT_HOURS_MAX))
+        limit = max(RECENT_LIMIT_MIN, min(limit, RECENT_LIMIT_MAX))
 
         cutoff_dt = datetime.now(timezone.utc) - timedelta(hours=hours)
         cutoff_apple = cutoff_dt.timestamp() - APPLE_EPOCH_OFFSET
@@ -1912,13 +1954,13 @@ class WhatsAppRepository:
     def get_stats(
         self,
         *,
-        top_chats: int = 10,
+        top_chats: int = STATS_TOP_CHATS_DEFAULT,
         after: str | None = None,
         before: str | None = None,
     ) -> dict[str, Any]:
         """Return high-level statistics about the WhatsApp database and top active chats."""
         self._ensure_contact_cache()
-        top_chats = max(0, min(top_chats, 50))
+        top_chats = max(STATS_TOP_CHATS_MIN, min(top_chats, STATS_TOP_CHATS_MAX))
 
         with self._connect(self.chat_db_path) as conn:
             chat_counts = {
@@ -2006,6 +2048,50 @@ class WhatsAppRepository:
             "top_chats": top,
         }
 
+    def list_local_media_message_ids(
+        self,
+        *,
+        after_apple: float | None = None,
+        limit: int = DIGEST_SCAN_LIMIT,
+    ) -> list[int]:
+        """Newest message ids whose attachment file is already on disk.
+
+        Used by the background digester. Undownloaded rows are omitted so they can be
+        picked up on a later scan once WhatsApp Desktop writes the file.
+        """
+        limit = max(1, min(int(limit), DIGEST_SCAN_QUERY_CAP))
+        placeholders = ",".join("?" for _ in DIGESTABLE_MESSAGE_TYPE_CODES)
+        where = [
+            "mi.ZMEDIALOCALPATH IS NOT NULL",
+            "TRIM(mi.ZMEDIALOCALPATH) != ''",
+            f"m.ZMESSAGETYPE IN ({placeholders})",
+        ]
+        params: list[Any] = list(DIGESTABLE_MESSAGE_TYPE_CODES)
+        if after_apple is not None:
+            where.append("m.ZMESSAGEDATE >= ?")
+            params.append(after_apple)
+        with self._connect(self.chat_db_path) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT m.Z_PK AS message_id, mi.ZMEDIALOCALPATH AS local_path
+                FROM ZWAMESSAGE m
+                JOIN ZWAMEDIAITEM mi ON m.ZMEDIAITEM = mi.Z_PK
+                WHERE {" AND ".join(where)}
+                ORDER BY m.ZMESSAGEDATE DESC
+                LIMIT ?
+                """,
+                [*params, limit * 4],
+            ).fetchall()
+        found: list[int] = []
+        for row in rows:
+            path = self._resolve_media_path(row["local_path"])
+            if path is None or not path.is_file() or path.stat().st_size <= 0:
+                continue
+            found.append(int(row["message_id"]))
+            if len(found) >= limit:
+                break
+        return found
+
     def get_media(
         self,
         *,
@@ -2023,7 +2109,7 @@ class WhatsAppRepository:
         shared contact cards still come back with ``data``.
         """
         self._ensure_contact_cache()
-        effective_max = max(1024, min(int(max_bytes), int(hard_max_bytes)))
+        effective_max = max(MEDIA_INLINE_MIN_BYTES, min(int(max_bytes), int(hard_max_bytes)))
 
         with self._connect(self.chat_db_path) as conn:
             row = conn.execute(

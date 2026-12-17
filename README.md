@@ -182,8 +182,7 @@ All tools are annotated with `readOnlyHint=True`, `destructiveHint=False`, `idem
 | `get_messages` | Read messages from a chat chronologically with `limit`/`offset`, `after`/`before` ISO-8601 date filters, `sender` filter (name, phone, JID, or `"me"`), `include_system`, and `oldest_first`. |
 | `search_messages` | Search message text and media captions (`query`, `exact_phrase`, `mode=auto\|like`, `sort=recent\|relevance`, `sender`, `after`/`before`, `message_type`, `starred_only`). Default uses the FTS5 index (word/prefix match, newest first); `mode="like"` matches substrings inside words. |
 | `get_message_context` | Fetch `before_count` and `after_count` messages surrounding a `message_id` returned by `search_messages`. |
-| `get_media` | Retrieve downloaded media attachments (images, audio, PDFs, documents, stickers, thumbnails) for a `message_id`. Returns a persistent signed `media_url` in HTTP mode, clear `display_hint`, and a fast vision preview (`max_dimension=1280` by default, or `original_resolution=True`). |
-| `digest_media` | Create short + detailed digests via OpenRouter (AllAlong digester model/schema). One call caches both; afterward `media.digest` (short, ~100 words) is attached on message tools and `media.digest_detail` (long) on `search_messages`. Supports images, video, audio, PDFs, docs. Requires `OPENROUTER_API_KEY`. |
+| `get_media` | Retrieve downloaded media attachments (images, audio, PDFs, documents, stickers, thumbnails) for a `message_id`. Returns a persistent signed `media_url` in HTTP mode, clear `display_hint`, and a fast vision preview (`max_dimension` from `limits.py`, or `original_resolution=True`). |
 | `search_contacts` | Search unified contacts across `ContactsV2.sqlite`, `LID.sqlite`, push names, and direct chats (includes `direct_chat_id`). |
 | `get_recent_activity` | Return messages across all chats from the last `hours` (default `24`), grouped by chat, optionally `unread_only=True`. |
 | `get_stats` | Database overview: chat counts by type, total/sent message counts, date span, and top most active chats. |
@@ -191,7 +190,7 @@ All tools are annotated with `readOnlyHint=True`, `destructiveHint=False`, `idem
 | Resource | Description |
 | :--- | :--- |
 | `whatsapp://chats` | JSON summary of the 50 most recently active chats. |
-| `whatsapp://stats` | JSON overview statistics and top 15 active chats. |
+| `whatsapp://stats` | JSON overview statistics and top active chats. |
 
 HTTP mode also exposes an unauthenticated `GET /health` endpoint returning `{"status": "ok"}` (no private data).
 
@@ -225,10 +224,12 @@ CLI flags override environment variables (automatically loaded from `local/.env`
 | `--no-media-urls` | `WHATSAPP_MCP_MEDIA_URLS` | `false` | Disable signed HTTP `/media/` URLs completely. |
 | `--reset-media-key` | — | `false` | Rotate the media signing key, immediately invalidating all previously minted `/media/` URLs. |
 | — | `WHATSAPP_MCP_INSTRUCTIONS_FILE` | bundled `agent_instructions.md` | Path to MCP handshake instructions Markdown (override). Else uses `local/agent_instructions.md` if present, then `src/whatsapp_mcp/agent_instructions.md`. |
-| — | `OPENROUTER_API_KEY` | — | Required for `digest_media` (same key AllAlong uses is fine). |
+| — | `OPENROUTER_API_KEY` | — | Required for background attachment digests (same key AllAlong uses is fine). |
 | — | `WHATSAPP_MCP_DIGEST_MODEL` | `meta/muse-ember-1.1:free` | OpenRouter model for attachment digests (AllAlong digester default). |
-| — | `WHATSAPP_MCP_DIGEST_SHORT_WORDS` | `100` | Soft word budget for the short digest (overridable per call via `short_words`). |
-| — | `WHATSAPP_MCP_DIGEST_MAX_BYTES` | `20971520` (20 MiB) | Max attachment size accepted for digests. |
+| — | `WHATSAPP_MCP_DIGEST_SHORT_WORDS` | `100` | Soft word budget for the short digest (`media.digest`). The long digest has no length cap. |
+| — | `WHATSAPP_MCP_DIGEST_LOOKBACK_HOURS` | `48` | How far back the background worker looks for new local media. |
+| — | `WHATSAPP_MCP_DIGEST_BACKGROUND` | `1` | Set `0` to stop automatic digests. |
+| — | `WHATSAPP_MCP_DIGEST_MAX_BYTES` | `limits.py` `DIGEST_MAX_BYTES` | Largest source file uploaded for a digest. |
 | — | `WHATSAPP_MCP_DIGEST_STT_MODEL` | `openai/whisper-1` | OpenRouter STT model used if native audio input is rejected. |
 | — | `WHATSAPP_MCP_DIGEST_DB` | next to audit log / `~/.config/whatsapp-mcp/digests.sqlite` | Cache of digests keyed by content hash + model + target length. |
 
