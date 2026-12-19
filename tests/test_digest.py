@@ -91,8 +91,9 @@ def test_extract_json_repairs_quotes_and_newlines() -> None:
 def test_sticker_prompt_has_short_and_long() -> None:
     prompt = build_system_prompt(kind="sticker", short_words=100)
     assert '"short"' in prompt and '"long"' in prompt
+    assert "sticker attached to a chat conversation" in prompt
     assert "popcorn eating meme" in prompt
-    assert "more detailed" in prompt
+    assert "full-text search" in prompt
     assert clip_is_one_second(1) is True
     assert clip_is_one_second(1.5) is False
     assert clip_is_one_second(0) is False
@@ -139,17 +140,18 @@ def test_parse_dual_and_legacy() -> None:
 
 def test_build_messages_asks_for_short_and_long() -> None:
     prompt = build_system_prompt(kind="image", short_words=100)
-    assert "no target length" in prompt.lower()
+    assert "image attached to a chat conversation" in prompt
+    assert "WhatsApp attachment" not in prompt
     assert "at most 100 words" not in prompt
-    assert "image is a document" in prompt
-    assert "whole readable text" in prompt
+    assert "screenshot, receipt, form, document photo, or chat capture" in prompt
+    assert "copies the readable text" in prompt
     assert "cuteness rating" in prompt
-    assert "verbatim" in prompt
+    assert "full-text search" in prompt
     assert "chat's main language is English" in prompt
     assert "translation into English" in prompt
     chinese = build_system_prompt(kind="image", short_words=100, language="Chinese")
     assert "chat's main language is Chinese" in chinese
-    assert "Write ``short`` in Chinese" in chinese
+    assert "Write short in Chinese" in chinese
     assert "translation into Chinese" in chinese
     assert '"short"' in prompt and '"long"' in prompt
     assert '"title"' not in prompt
@@ -157,13 +159,21 @@ def test_build_messages_asks_for_short_and_long() -> None:
     assert "key_points" not in prompt
     assert "entities" not in prompt
     audio = build_system_prompt(kind="audio", short_words=100)
-    assert "short is a summary" in audio
-    assert "transcript, verbatim" in audio
+    assert "voice note or audio clip attached to a chat conversation" in audio
+    assert "long is the transcript" in audio
+    assert "Do not describe the voice" not in audio
+    assert "voice, accent, noise, music, or recording quality" in audio
+    video = build_system_prompt(kind="video", short_words=100)
+    assert "video attached to a chat conversation" in video
     document = build_system_prompt(kind="document", short_words=100)
-    assert "short is a summary" in document
+    assert "document attached to a chat conversation" in document
     assert "do not replace the text with a summary" in document.lower()
-    assert "Do not invent extra text to fill the reply" in document
+    pdf = build_system_prompt(kind="pdf", short_words=100)
+    assert "PDF attached to a chat conversation" in pdf
+    text = build_system_prompt(kind="text", short_words=100)
+    assert "text file attached to a chat conversation" in text
     zip_prompt = build_system_prompt(kind="zip", short_words=100)
+    assert "zip archive attached to a chat conversation" in zip_prompt
     assert "file list" in zip_prompt
     assert "Do not invent file contents" in zip_prompt
     assert parse_chat_languages({"languages": ["chinese", "English", "chinese"]}) == ["Chinese", "English"]

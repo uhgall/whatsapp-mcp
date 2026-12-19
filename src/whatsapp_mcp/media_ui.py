@@ -42,10 +42,12 @@ _PROMPT_NOTE = {
         ),
 }
 _LANGUAGE_NOTE = (
+    "Each media type has its own prompt. "
     "The digest is written in the chat's main language. "
     "That language is detected from recent messages, main language first. "
     "If the chat has no usable text, the language is English. "
-    "Long keeps the original text and adds a translation into the chat language when they differ."
+    "Long keeps the original text and adds a translation into the chat language when they differ. "
+    "Short and long are stored for full-text search, so they include words someone might reasonably search for."
 )
 
 
