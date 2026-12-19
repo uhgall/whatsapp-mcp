@@ -180,12 +180,23 @@ All tools are annotated with `readOnlyHint=True`, `destructiveHint=False`, `idem
 | `list_chats` | List conversations by recent activity; filter by `query` (matches resolved contact names/phones/JIDs), `chat_type` (`all`, `direct`, `group`, `community`, `channel`, `broadcast`, `status`), `only_unread`, `include_archived`, with pagination. |
 | `get_chat_info` | Detailed chat metadata: message counts, date range, starred count, group creation info, and full participant list with admin status and resolved names. |
 | `get_messages` | Read messages from a chat chronologically with `limit`/`offset`, `after`/`before` ISO-8601 date filters, `sender` filter (name, phone, JID, or `"me"`), `include_system`, and `oldest_first`. |
-| `search_messages` | Search message text and media captions (`query`, `exact_phrase`, `mode=auto\|like`, `sort=recent\|relevance`, `sender`, `after`/`before`, `message_type`, `starred_only`). Default uses the FTS5 index (word/prefix match, newest first); `mode="like"` matches substrings inside words. |
+| `search_messages` | Search message text, media captions, and stored digests (`query`, `exact_phrase`, `mode=auto\|like`, `sort=recent\|relevance`, `sender`, `after`/`before`, `message_type`, `starred_only`). A word that is only in the long digest (OCR or transcript) still matches. Default uses the FTS5 index (word/prefix match, newest first); `mode="like"` matches substrings inside words. |
 | `get_message_context` | Fetch `before_count` and `after_count` messages surrounding a `message_id` returned by `search_messages`. |
 | `get_media` | Retrieve downloaded media attachments (images, audio, PDFs, documents, stickers, thumbnails) for a `message_id`. Returns a persistent signed `media_url` in HTTP mode, clear `display_hint`, and a fast vision preview (`max_dimension` from `limits.py`, or `original_resolution=True`). |
 | `search_contacts` | Search unified contacts across `ContactsV2.sqlite`, `LID.sqlite`, push names, and direct chats (includes `direct_chat_id`). |
 | `get_recent_activity` | Return messages across all chats from the last `hours` (default `24`), grouped by chat, optionally `unread_only=True`. |
 | `get_stats` | Database overview: chat counts by type, total/sent message counts, date span, and top most active chats. |
+
+### Media digests
+
+One model call stores two digests for each downloaded photo, video, voice note, sticker, GIF, or document. A zip with 20 files or fewer is opened, and each file is digested as its own attachment with a `from_zip` flag. A zip with more than 20 files is digested from the file list only.
+
+The digest model first returns the chat's languages, main language first. Digestion uses that main language. If the chat has only media and no usable text, the language is English. Short is written in the chat language. Long keeps original text, signs, and speech, and adds a translation into the chat language when the original is in another language. The same file in chats of different languages is stored separately.
+
+- **Short** (`media.digest`) is on `get_messages`, `get_message_context`, `get_recent_activity`, and `search_messages`. It is the summary text, and its length follows what is actually in the file. Each stored digest records the prompt version and model that produced it. The media page shows both.
+- **Long** (`media.digest_detail`) is on `search_messages` only. For a document, a photo of a document, or audio, it is the whole text or transcript. For other images, video, and stickers, it is a more detailed description whose length follows the content. Reading a chat omits it so a thread of photos does not include every transcript.
+
+Reads attach a digest only after the background pass has stored it. That pass covers the newest downloaded files of each type (10 for now; `DIGEST_BACKFILL_PER_TYPE` in `limits.py`) and checks every 30 seconds for files that appear later.
 
 | Resource | Description |
 | :--- | :--- |
@@ -225,13 +236,12 @@ CLI flags override environment variables (automatically loaded from `local/.env`
 | `--reset-media-key` | — | `false` | Rotate the media signing key, immediately invalidating all previously minted `/media/` URLs. |
 | — | `WHATSAPP_MCP_INSTRUCTIONS_FILE` | bundled `agent_instructions.md` | Path to MCP handshake instructions Markdown (override). Else uses `local/agent_instructions.md` if present, then `src/whatsapp_mcp/agent_instructions.md`. |
 | — | `OPENROUTER_API_KEY` | — | Required for background attachment digests (same key AllAlong uses is fine). |
-| — | `WHATSAPP_MCP_DIGEST_MODEL` | `meta/muse-ember-1.1:free` | OpenRouter model for attachment digests (AllAlong digester default). |
-| — | `WHATSAPP_MCP_DIGEST_SHORT_WORDS` | `100` | Soft word budget for the short digest (`media.digest`). The long digest has no length cap. |
-| — | `WHATSAPP_MCP_DIGEST_LOOKBACK_HOURS` | `48` | How far back the background worker looks for new local media. |
+| — | `WHATSAPP_MCP_DIGEST_MODEL` | `qwen/qwen3.8-omni-flash` | OpenRouter model for attachment digests. |
+| — | `WHATSAPP_MCP_DIGEST_SHORT_WORDS` | `100` | Stored with each digest for compatibility. The prompt does not treat this as a word target or ceiling; length follows the content. |
 | — | `WHATSAPP_MCP_DIGEST_BACKGROUND` | `1` | Set `0` to stop automatic digests. |
 | — | `WHATSAPP_MCP_DIGEST_MAX_BYTES` | `limits.py` `DIGEST_MAX_BYTES` | Largest source file uploaded for a digest. |
 | — | `WHATSAPP_MCP_DIGEST_STT_MODEL` | `openai/whisper-1` | OpenRouter STT model used if native audio input is rejected. |
-| — | `WHATSAPP_MCP_DIGEST_DB` | next to audit log / `~/.config/whatsapp-mcp/digests.sqlite` | Cache of digests keyed by content hash + model + target length. |
+| — | `WHATSAPP_MCP_DIGEST_DB` | next to audit log / `~/.config/whatsapp-mcp/digests.sqlite` | Cache of digests keyed by content hash + model + chat language. Each row stores the prompt version that produced it. A new prompt version regenerates the digest. |
 
 ---
 

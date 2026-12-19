@@ -37,6 +37,8 @@
         <button id="themeBtn" class="btn btn-ghost" title="Toggle light/dark theme">Light</button>
         <a class="btn" href="/" title="Home">Home</a>
         <a class="btn" href="/browse" title="Open thread browser / tool playground">Browse</a>
+        <a class="btn" href="/media" title="Downloaded media and digests">Media</a>
+        <a class="btn" href="/errors" title="Digest errors">Errors</a>
         <!--LOGOUT-->
       </div>
     </div>
@@ -91,27 +93,6 @@
       </div>
     </div>
 
-    <div class="media-gallery-section" id="mediaGallerySection" style="display:none">
-      <div class="sec-head">
-        <div class="sec-title">
-          Accessed Media
-          <span class="pill" id="mediaCountPill">0 items</span>
-          <button id="revokedPillBtn" class="pill pill-clear" style="display:none;color:var(--danger);border-color:rgba(248,113,113,0.35);background:var(--danger-soft)" title="View or restore revoked media URLs"></button>
-        </div>
-        <div class="mg-controls">
-          <div class="seg" id="mediaScopeSeg" role="group" aria-label="Media gallery timeframe">
-            <button data-scope="window" class="active">Window</button>
-            <button data-scope="all">All time</button>
-          </div>
-          <button id="openAllMediaBtn" class="btn" title="Browse &amp; search all accessed media">View all media</button>
-        </div>
-      </div>
-      <div class="media-gallery" id="mediaGallery"></div>
-      <div class="mg-more-bar" id="mediaMoreBar" style="display:none">
-        <button id="mediaShowAllInlineBtn" class="btn">View all media →</button>
-      </div>
-    </div>
-
     <div class="sec-head">
       <div class="sec-title">
         Request &amp; Response Feed
@@ -157,51 +138,6 @@
         </div>
       </div>
     </div>
-  </div>
-
-  <!-- All Media Browser Modal -->
-  <div class="modal-backdrop" id="allMediaModal" role="dialog" aria-modal="true" aria-labelledby="allMediaTitle">
-    <div class="modal-box">
-      <div class="modal-head">
-        <h2 id="allMediaTitle">All Accessed Media <span class="pill" id="allMediaCountPill">0 items</span></h2>
-        <button class="modal-close" id="closeAllMediaBtn" title="Close (Esc)">×</button>
-      </div>
-      <div class="modal-toolbar">
-        <div class="search-box">
-          <input id="allMediaSearch" type="text" placeholder="Filter by chat, sender, caption, filename, or #message_id…" autocomplete="off" />
-          <button id="allMediaSearchClear" class="search-clear" title="Clear search">×</button>
-        </div>
-        <div class="seg" id="allMediaTypeSeg" role="group" aria-label="Media type">
-          <button data-mtype="" class="active">All</button>
-          <button data-mtype="image">Images</button>
-          <button data-mtype="audio">Audio</button>
-          <button data-mtype="video">Video</button>
-          <button data-mtype="other">Docs &amp; Other</button>
-        </div>
-      </div>
-      <div class="modal-body">
-        <div class="media-gallery" id="allMediaGrid"></div>
-        <div class="mg-more-bar" id="allMediaLoadMoreBar" style="display:none">
-          <button id="allMediaLoadMoreBtn" class="btn">Load more…</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Revoked Media Links Modal -->
-  <div class="modal-backdrop" id="revokedModal" role="dialog" aria-modal="true" aria-labelledby="revokedModalTitle">
-    <div class="modal-box compact">
-      <div class="modal-head">
-        <h2 id="revokedModalTitle">Revoked Media Links</h2>
-        <button class="modal-close" id="closeRevokedBtn" title="Close (Esc)">×</button>
-      </div>
-      <div class="modal-body" id="revokedListBody"></div>
-    </div>
-  </div>
-
-  <div class="toast" id="toast" role="status" aria-live="polite">
-    <span id="toastMsg"></span>
-    <button type="button" class="toast-undo" id="toastUndoBtn" style="display:none">Restore link</button>
   </div>
 
 <script src="/static/logs.js"></script>

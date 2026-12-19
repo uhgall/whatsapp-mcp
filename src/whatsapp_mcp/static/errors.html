@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WhatsApp MCP · Errors</title>
+  <link rel="stylesheet" href="/static/common.css" />
+  <link rel="stylesheet" href="/static/browse.css" />
+  <link rel="stylesheet" href="/static/errors.css" />
+</head>
+<body>
+  <header>
+    <div>
+      <h1>WhatsApp MCP · Errors</h1>
+      <div class="sub">Digest failures. Mark one handled after you have dealt with it. Repeats are grouped as duplicates.</div>
+    </div>
+    <nav>
+      <a class="pill" href="/">Home</a>
+      <a class="pill" href="/browse">Browse</a>
+      <a class="pill" href="/media">Media</a>
+      <a class="pill" href="/logs">Activity log</a>
+      <!--LOGOUT-->
+    </nav>
+  </header>
+  <main class="err-page">
+    <div class="err-bar">
+      <div class="media-tabs" id="handledTabs" role="tablist">
+        <button type="button" class="active" data-handled="open">Open</button>
+        <button type="button" data-handled="handled">Handled</button>
+        <button type="button" data-handled="all">All</button>
+      </div>
+      <button class="ghost" id="refreshBtn" type="button">Refresh</button>
+    </div>
+    <div id="errList"></div>
+  </main>
+  <script src="/static/errors.js"></script>
+</body>
+</html>

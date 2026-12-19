@@ -8,7 +8,9 @@ Read-only access to WhatsApp Desktop on this Mac. Do not claim you can send, edi
 
 Typical flow: get_recent_activity for "what happened lately"; list_chats or search_contacts to find a conversation; get_messages to read it; search_messages then get_message_context when hunting for a keyword. Use get_media only when you need the original file.
 
-Images, video, audio, stickers, and documents are digested in the background. media.digest is the short one and is already on message reads. media.digest_detail is the long one and is on search hits. Do not ask for a separate digest.
+Downloaded photos, videos, voice notes, stickers, documents, and zip archives are digested in the background. Do not ask for a separate digest. A file that just arrived may not have one yet. A zip with 20 files or fewer is opened and each file is digested as its own attachment, flagged from_zip. A larger zip is digested from the file list.
+
+media.digest is the short digest text (a summary whose length follows what is in the file), written in the chat's main language. It is included on get_messages, get_message_context, get_recent_activity, and search_messages when it has already been stored. media.digest_detail is the long digest text (whole text or transcript for documents and audio, a more detailed description otherwise) and is included only on search_messages. Long keeps the original text and adds a translation into the chat language when they differ. If the chat has no usable text, the language is English. search_messages matches those stored words too, so a query that appears only inside a photo, document, or voice note still returns that message.
 
 Data is live from Desktop. Missing items usually mean the phone has not synced them here, or Desktop never downloaded the attachment. Waiting does not download files; ask the user to open the chat in Desktop and tap the attachment.
 

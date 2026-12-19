@@ -5,7 +5,6 @@
     action: "",
     status: "",
     mediaOnly: false,
-    mediaScope: "window", // "window" | "all"
     query: "",
     limit: 50,
     offset: 0,
@@ -15,17 +14,8 @@
     viewModes: new Map(), // eventId -> "readable" | "json"
     agentColors: new Map(),
     agentNames: new Map(),
-    mediaByKey: new Map(),
     lastStats: null,
     lastEvents: null,
-    allMediaOpen: false,
-    allMediaQuery: "",
-    allMediaType: "",
-    allMediaOffset: 0,
-    allMediaItems: [],
-    allMediaHasMore: false,
-    toastTimer: null,
-    lastRevokedPayload: null,
   };
 
   const PALETTE = [
@@ -155,22 +145,14 @@
       evParams.set("limit", String(state.limit));
       evParams.set("offset", String(state.offset));
 
-      const mgParams = new URLSearchParams();
-      if (state.mediaScope === "window" && state.hours > 0) {
-        mgParams.set("hours", String(state.hours));
-      }
-      mgParams.set("limit", "12");
-
-      const [stats, eventsData, mediaGallery] = await Promise.all([
+      const [stats, eventsData] = await Promise.all([
         apiGet("/api/logs/stats" + (hParam ? "?" + hParam : "")),
         apiGet("/api/logs?" + evParams.toString()),
-        apiGet("/api/logs/media-gallery?" + mgParams.toString()),
       ]);
 
       state.lastStats = stats;
       state.lastEvents = eventsData;
       renderStats(stats);
-      renderMediaGallery(mediaGallery || {});
       renderEvents(eventsData);
       document.getElementById("lastUpdated").textContent = "Updated " + new Date().toLocaleTimeString();
       if (stats.db_path) {
@@ -386,294 +368,6 @@
         tooltip.style.opacity = "0";
       });
     });
-  }
-
-  const ICON_DOWNLOAD =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-    '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>' +
-    '<polyline points="7 10 12 15 17 10"/>' +
-    '<line x1="12" y1="15" x2="12" y2="3"/></svg>';
-
-  const ICON_TRASH =
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-    '<polyline points="3 6 5 6 21 6"/>' +
-    '<path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>' +
-    '<path d="M10 11v6"/><path d="M14 11v6"/>' +
-    '<path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
-
-  function showToast(msg, undoPayload = null) {
-    const el = document.getElementById("toast");
-    const msgEl = document.getElementById("toastMsg");
-    const undoBtn = document.getElementById("toastUndoBtn");
-    msgEl.textContent = msg;
-    state.lastRevokedPayload = undoPayload;
-    undoBtn.style.display = undoPayload ? "inline-flex" : "none";
-    el.classList.add("show");
-    clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => {
-      el.classList.remove("show");
-      state.lastRevokedPayload = null;
-    }, 5500);
-  }
-
-  function buildMediaCardHtml(item) {
-    const mkey = item.media_key || (item.content_hash ? "h:" + item.content_hash : "m:" + item.message_id);
-    state.mediaByKey.set(mkey, item);
-    const isImg = item.mime_type && item.mime_type.startsWith("image/");
-    const thumbQ = item.is_thumbnail ? "?thumbnail=1" : "";
-    const previewHref = "/api/logs/media/" + encodeURIComponent(item.message_id) + thumbQ;
-    const downloadHref = "/api/logs/media/" + encodeURIComponent(item.message_id) + "?download=1";
-    const openUrl = isImg ? ("/api/logs/media/" + encodeURIComponent(item.message_id)) : (item.media_url || downloadHref);
-
-    const thumbHtml = isImg
-      ? '<img src="' + previewHref + '" alt="Media" loading="lazy" />'
-      : '<div class="mg-file-icon">' + esc((item.message_type || "file").slice(0, 12)) + "</div>";
-    const counts = [];
-    if (item.tool_calls > 0) counts.push(item.tool_calls + " tool");
-    if (item.url_fetches > 0) counts.push(item.url_fetches + " view" + (item.url_fetches === 1 ? "" : "s"));
-    const badge = counts.join(" · ") || "media";
-    const title = item.caption || item.filename || ("Message #" + item.message_id);
-    const chats = Array.isArray(item.chat_names) && item.chat_names.length ? item.chat_names : (item.chat_name ? [item.chat_name] : []);
-    const chatLabel = chats.length > 1 ? (chats[0] + " (+" + (chats.length - 1) + " chats)") : (chats[0] || "");
-    const sub = [chatLabel, item.sender_name, item.size_bytes ? fmtBytes(item.size_bytes) : null].filter(Boolean).join(" · ");
-    const agentsText = (item.agents || []).slice(0, 2).join(", ") || fmtRel(item.last_accessed);
-
-    return (
-      '<div class="mg-card" data-mkey="' + esc(mkey) + '" title="Click to filter feed to this media">' +
-        '<div class="mg-thumb">' +
-          thumbHtml +
-          '<span class="mg-badge">' + esc(badge) + '</span>' +
-          '<div class="mg-corner-actions">' +
-            '<a class="mg-corner-btn" href="' + downloadHref + '" download title="Download original file" aria-label="Download">' + ICON_DOWNLOAD + '</a>' +
-            '<button type="button" class="mg-corner-btn danger" data-delete-key="' + esc(mkey) + '" title="Revoke public link everywhere &amp; remove from log" aria-label="Delete and revoke">' + ICON_TRASH + '</button>' +
-          '</div>' +
-        '</div>' +
-        '<div class="mg-body">' +
-          '<div class="mg-title">' + esc(title) + '</div>' +
-          '<div class="mg-sub" title="' + esc(chats.join(", ")) + '">' + esc(sub) + '</div>' +
-          '<div class="mg-foot">' +
-            '<span title="' + esc(item.last_accessed || "") + '">' + esc(agentsText) + '</span>' +
-            '<span class="mg-foot-links">' +
-              '<a href="' + esc(openUrl) + '" target="_blank" rel="noopener noreferrer">Open ↗</a>' +
-            '</span>' +
-          '</div>' +
-        '</div>' +
-      '</div>'
-    );
-  }
-
-  function bindMediaCardEvents(container, { closeModalOnSelect = false } = {}) {
-    container.querySelectorAll(".mg-card[data-mkey]").forEach((card) => {
-      card.addEventListener("click", (e) => {
-        if (e.target.closest("a")) return;
-        const mkey = card.getAttribute("data-mkey");
-        const item = state.mediaByKey.get(mkey);
-        if (!item) return;
-        const filterVal = item.content_hash || String(item.message_id || "");
-        searchInput.value = filterVal;
-        state.query = filterVal;
-        searchClear.classList.add("show");
-        state.offset = 0;
-        if (closeModalOnSelect) closeAllMediaModal();
-        refreshAll();
-      });
-    });
-    container.querySelectorAll("button[data-delete-key]").forEach((btn) => {
-      btn.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const mkey = btn.getAttribute("data-delete-key");
-        const item = state.mediaByKey.get(mkey);
-        if (!item) return;
-        btn.disabled = true;
-        await deleteAndRevokeMedia(item);
-      });
-    });
-  }
-
-  function renderMediaGallery(data) {
-    const sec = document.getElementById("mediaGallerySection");
-    const grid = document.getElementById("mediaGallery");
-    const pill = document.getElementById("mediaCountPill");
-    const moreBar = document.getElementById("mediaMoreBar");
-    const showAllInlineBtn = document.getElementById("mediaShowAllInlineBtn");
-    const openAllBtn = document.getElementById("openAllMediaBtn");
-    const revokedBtn = document.getElementById("revokedPillBtn");
-
-    const items = data.items || [];
-    const total = Number(data.total ?? items.length);
-    const totalAll = Number(data.total_all_time ?? total);
-    const revokedCount = Number(data.revoked_count ?? 0);
-
-    if (totalAll === 0 && revokedCount === 0) {
-      sec.style.display = "none";
-      grid.innerHTML = "";
-      return;
-    }
-    sec.style.display = "block";
-
-    if (revokedCount > 0) {
-      revokedBtn.style.display = "inline-flex";
-      revokedBtn.textContent = revokedCount + " revoked";
-    } else {
-      revokedBtn.style.display = "none";
-    }
-
-    if (state.mediaScope === "all") {
-      pill.textContent = fmtNum(total) + (total === 1 ? " item (all time)" : " items (all time)");
-    } else {
-      pill.textContent =
-        fmtNum(total) + " in window" + (totalAll > total ? " · " + fmtNum(totalAll) + " all time" : "");
-    }
-    openAllBtn.textContent = "View all media (" + fmtNum(totalAll) + ")";
-
-    if (!items.length) {
-      grid.innerHTML =
-        '<div class="mg-empty-bar" style="grid-column:1/-1">' +
-          '<span>No media accessed in this time window, but <b>' + fmtNum(totalAll) + '</b> item(s) exist across all time.</span>' +
-          '<button type="button" class="btn" id="mgSwitchAllBtn">Show all ' + fmtNum(totalAll) + ' items</button>' +
-        '</div>';
-      moreBar.style.display = "none";
-      const sw = document.getElementById("mgSwitchAllBtn");
-      if (sw) sw.addEventListener("click", () => openAllMediaModal());
-      return;
-    }
-
-    grid.innerHTML = items.map(buildMediaCardHtml).join("");
-    bindMediaCardEvents(grid, { closeModalOnSelect: false });
-
-    if (data.has_more || totalAll > items.length) {
-      moreBar.style.display = "flex";
-      showAllInlineBtn.textContent = "View all " + fmtNum(totalAll) + " media items →";
-    } else {
-      moreBar.style.display = "none";
-    }
-  }
-
-  async function fetchAllMediaPage({ reset = false } = {}) {
-    if (reset) {
-      state.allMediaOffset = 0;
-      state.allMediaItems = [];
-    }
-    const params = new URLSearchParams();
-    params.set("limit", "60");
-    params.set("offset", String(state.allMediaOffset));
-    if (state.allMediaQuery.trim()) params.set("q", state.allMediaQuery.trim());
-    if (state.allMediaType) params.set("type", state.allMediaType);
-
-    const data = await apiGet("/api/logs/media-gallery?" + params.toString());
-    const batch = data.items || [];
-    state.allMediaItems = reset ? batch : state.allMediaItems.concat(batch);
-    state.allMediaOffset = state.allMediaItems.length;
-    state.allMediaHasMore = Boolean(data.has_more);
-
-    const pill = document.getElementById("allMediaCountPill");
-    pill.textContent = fmtNum(data.total || 0) + ((data.total || 0) === 1 ? " item" : " items");
-
-    const grid = document.getElementById("allMediaGrid");
-    if (!state.allMediaItems.length) {
-      grid.innerHTML =
-        '<div class="empty" style="grid-column:1/-1"><h3>No media found</h3>' +
-        '<p>Try clearing your search or media type filter.</p></div>';
-    } else {
-      grid.innerHTML = state.allMediaItems.map(buildMediaCardHtml).join("");
-      bindMediaCardEvents(grid, { closeModalOnSelect: true });
-    }
-
-    const loadMoreBar = document.getElementById("allMediaLoadMoreBar");
-    loadMoreBar.style.display = state.allMediaHasMore ? "flex" : "none";
-  }
-
-  function openAllMediaModal() {
-    state.allMediaOpen = true;
-    document.getElementById("allMediaModal").classList.add("open");
-    fetchAllMediaPage({ reset: true });
-  }
-
-  function closeAllMediaModal() {
-    state.allMediaOpen = false;
-    document.getElementById("allMediaModal").classList.remove("open");
-  }
-
-  async function deleteAndRevokeMedia(item) {
-    const label = item.caption || item.filename || item.chat_name || ("Message #" + item.message_id);
-    const payload = {
-      content_hash: item.content_hash || null,
-      message_id: item.message_id || null,
-      label,
-    };
-    const res = await fetch("/api/logs/media/delete", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Requested-With": "whatsapp-mcp-viewer",
-      },
-      body: JSON.stringify(payload),
-    });
-    if (res.ok) {
-      const data = await res.json();
-      const undoRef = {
-        content_hash: (data.revoked_hashes && data.revoked_hashes[0]) || item.content_hash || null,
-        message_id: item.message_id || null,
-      };
-      showToast("Public link revoked everywhere & removed from log", undoRef);
-      await refreshAll();
-      if (state.allMediaOpen) await fetchAllMediaPage({ reset: true });
-    }
-  }
-
-  async function unrevokeMedia(payload) {
-    const res = await fetch("/api/logs/media/unrevoke", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Requested-With": "whatsapp-mcp-viewer",
-      },
-      body: JSON.stringify(payload),
-    });
-    return res.ok;
-  }
-
-  async function openRevokedModal() {
-    const modal = document.getElementById("revokedModal");
-    const body = document.getElementById("revokedListBody");
-    body.innerHTML = '<div style="color:var(--text-muted);font-size:12.5px">Loading…</div>';
-    modal.classList.add("open");
-    const data = await apiGet("/api/logs/media/revoked");
-    const items = data.items || [];
-    if (!items.length) {
-      body.innerHTML = '<div class="empty" style="padding:20px"><h3>No revoked links</h3><p>All signed media URLs are currently active.</p></div>';
-      return;
-    }
-    body.innerHTML = items.map((r, idx) => {
-      const subParts = [
-        r.content_hash ? ("sha256:" + r.content_hash.slice(0, 12)) : null,
-        r.message_ids && r.message_ids.length ? (r.message_ids.length + " ref" + (r.message_ids.length === 1 ? "" : "s")) : null,
-        "Revoked " + fmtLocalTime(r.revoked_at_iso),
-      ].filter(Boolean).join(" · ");
-      return (
-        '<div class="revoked-row">' +
-          '<div style="min-width:0"><div class="mg-title">' + esc(r.label || "Revoked media") + '</div><div style="font-size:11px;color:var(--text-dim)">' + esc(subParts) + '</div></div>' +
-          '<button type="button" class="btn" data-rev-idx="' + idx + '">Restore</button>' +
-        '</div>'
-      );
-    }).join("");
-    body.querySelectorAll("button[data-rev-idx]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const entry = items[Number(btn.getAttribute("data-rev-idx"))];
-        if (!entry) return;
-        btn.disabled = true;
-        if (await unrevokeMedia({ content_hash: entry.content_hash || null, message_id: entry.message_id || null })) {
-          await refreshAll();
-          await openRevokedModal();
-        }
-      });
-    });
-  }
-
-  function closeRevokedModal() {
-    document.getElementById("revokedModal").classList.remove("open");
   }
 
   function hasReadableView(ev) {
@@ -1026,66 +720,6 @@
     refreshAll();
   });
 
-  // Media gallery scope toggle + All Media browser + Delete/Revoke modals
-  document.querySelectorAll("#mediaScopeSeg button").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#mediaScopeSeg button").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.mediaScope = btn.getAttribute("data-scope") || "window";
-      refreshAll();
-    });
-  });
-
-  document.getElementById("openAllMediaBtn").addEventListener("click", openAllMediaModal);
-  document.getElementById("mediaShowAllInlineBtn").addEventListener("click", openAllMediaModal);
-  document.getElementById("closeAllMediaBtn").addEventListener("click", closeAllMediaModal);
-  document.getElementById("allMediaModal").addEventListener("click", (e) => {
-    if (e.target.id === "allMediaModal") closeAllMediaModal();
-  });
-  document.getElementById("allMediaLoadMoreBtn").addEventListener("click", () => {
-    fetchAllMediaPage({ reset: false });
-  });
-
-  let allMediaDebounce = null;
-  const allMediaSearch = document.getElementById("allMediaSearch");
-  const allMediaSearchClear = document.getElementById("allMediaSearchClear");
-  allMediaSearch.addEventListener("input", () => {
-    state.allMediaQuery = allMediaSearch.value;
-    allMediaSearchClear.classList.toggle("show", Boolean(state.allMediaQuery));
-    clearTimeout(allMediaDebounce);
-    allMediaDebounce = setTimeout(() => fetchAllMediaPage({ reset: true }), 200);
-  });
-  allMediaSearchClear.addEventListener("click", () => {
-    allMediaSearch.value = "";
-    state.allMediaQuery = "";
-    allMediaSearchClear.classList.remove("show");
-    fetchAllMediaPage({ reset: true });
-  });
-
-  document.querySelectorAll("#allMediaTypeSeg button").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll("#allMediaTypeSeg button").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      state.allMediaType = btn.getAttribute("data-mtype") || "";
-      fetchAllMediaPage({ reset: true });
-    });
-  });
-
-  document.getElementById("revokedPillBtn").addEventListener("click", openRevokedModal);
-  document.getElementById("closeRevokedBtn").addEventListener("click", closeRevokedModal);
-  document.getElementById("revokedModal").addEventListener("click", (e) => {
-    if (e.target.id === "revokedModal") closeRevokedModal();
-  });
-
-  document.getElementById("toastUndoBtn").addEventListener("click", async () => {
-    const ref = state.lastRevokedPayload;
-    if (!ref) return;
-    if (await unrevokeMedia(ref)) {
-      showToast("Media link restored");
-      await refreshAll();
-    }
-  });
-
   let searchDebounce = null;
   const searchInput = document.getElementById("searchInput");
   const searchClear = document.getElementById("searchClear");
@@ -1106,16 +740,6 @@
     refreshAll();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") {
-      if (document.getElementById("revokedModal").classList.contains("open")) {
-        closeRevokedModal();
-        return;
-      }
-      if (state.allMediaOpen) {
-        closeAllMediaModal();
-        return;
-      }
-    }
     if (e.key === "/" && document.activeElement !== searchInput && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) {
       e.preventDefault();
       searchInput.focus();

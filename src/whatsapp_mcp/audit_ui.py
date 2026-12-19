@@ -56,7 +56,16 @@ VIEWER_API_HEADERS = {
     "X-Content-Type-Options": "nosniff",
 }
 
-VIEWER_PUBLIC_PREFIXES = ("/logs", "/api/logs", "/browse", "/api/browse")
+VIEWER_PUBLIC_PREFIXES = (
+    "/logs",
+    "/api/logs",
+    "/browse",
+    "/api/browse",
+    "/media",
+    "/api/media",
+    "/errors",
+    "/api/errors",
+)
 
 
 def is_viewer_path(path: str) -> bool:
@@ -69,11 +78,17 @@ def is_viewer_path(path: str) -> bool:
         or path.startswith("/browse/")
         or path == "/api/browse"
         or path.startswith("/api/browse/")
+        or path == "/media"
+        or path == "/api/media"
+        or path.startswith("/api/media/")
+        or path == "/errors"
+        or path == "/api/errors"
+        or path.startswith("/api/errors/")
     )
 
 
 def is_human_ui_path(path: str) -> bool:
-    """Home / Browse / Logs / static UI assets — localhost only; not published on the tunnel."""
+    """Home / Browse / Media / Logs / Errors / static UI assets — localhost only; not published on the tunnel."""
     if path == "/" or path == "":
         return True
     if path.startswith("/static/"):
@@ -581,5 +596,11 @@ def build_standalone_viewer_app(
 
         for path, methods, handler in browse_routes(mcp_tool_runner(mcp), repo, guard=guard):
             routes.append(Route(path, handler, methods=methods))
+        digester = getattr(mcp, "media_digester", None)
+        if digester is not None:
+            from whatsapp_mcp.media_ui import media_routes
+
+            for path, methods, handler in media_routes(repo, digester, guard=guard):
+                routes.append(Route(path, handler, methods=methods))
 
     return Starlette(routes=routes)

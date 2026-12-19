@@ -484,18 +484,10 @@
   function renderDigestFields(fields, label) {
     const wrap = el("div", { className: "digest-block" });
     if (label) wrap.appendChild(el("div", { className: "meta-line", text: label }));
-    wrap.appendChild(el("div", { className: "body", text: fields.title || fields.rendered || "Digest" }));
-    if (fields.what_it_is) wrap.appendChild(el("div", { className: "notice", text: fields.what_it_is }));
-    const pts = fields.key_points || [];
-    if (pts.length) {
-      const ul = el("ul", { className: "digest-points" });
-      pts.forEach((p) => ul.appendChild(el("li", { text: p })));
-      wrap.appendChild(ul);
-    }
-    const extras = [];
-    if ((fields.entities || []).length) extras.push("Entities: " + fields.entities.join(", "));
-    if ((fields.numbers || []).length) extras.push("Numbers: " + fields.numbers.join(", "));
-    if (extras.length) wrap.appendChild(el("div", { className: "meta-line", text: extras.join(" · ") }));
+    const text = typeof fields === "string"
+      ? fields
+      : (fields && (fields.text || fields.what_it_is || fields.rendered || fields.title)) || "Digest";
+    wrap.appendChild(el("div", { className: "notice", text: text }));
     return wrap;
   }
 

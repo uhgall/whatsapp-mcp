@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>WhatsApp MCP · Media</title>
+  <link rel="stylesheet" href="/static/common.css" />
+  <link rel="stylesheet" href="/static/browse.css" />
+  <link rel="stylesheet" href="/static/media.css" />
+</head>
+<body>
+  <header>
+    <div>
+      <h1>WhatsApp MCP · Media</h1>
+      <div class="sub">Downloaded photos, audio, video, and documents, with their digests</div>
+    </div>
+    <nav>
+      <a class="pill" href="/">Home</a>
+      <a class="pill" href="/browse">Browse</a>
+      <a class="pill" href="/logs">Activity log</a>
+      <a class="pill" href="/errors">Errors</a>
+      <!--LOGOUT-->
+    </nav>
+  </header>
+  <main class="media-page">
+    <div class="media-tabs" id="mediaTabs" role="tablist">
+      <button type="button" class="active" data-type="">All</button>
+      <button type="button" data-type="image">Images</button>
+      <button type="button" data-type="video">Video</button>
+      <button type="button" data-type="audio">Audio</button>
+      <button type="button" data-type="document">Documents</button>
+      <button type="button" data-type="gif">GIFs</button>
+      <button type="button" data-type="sticker">Stickers</button>
+    </div>
+    <div class="media-bar">
+      <div class="sec" id="mediaCount">Loading…</div>
+      <button class="ghost" id="refreshBtn" type="button">Refresh</button>
+    </div>
+    <section class="eval-head" id="evalHead" hidden></section>
+    <div class="media-grid" id="mediaGrid"></div>
+  </main>
+  <script src="/static/media.js"></script>
+</body>
+</html>

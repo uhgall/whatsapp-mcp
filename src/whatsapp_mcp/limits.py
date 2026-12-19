@@ -83,8 +83,21 @@ BROWSE_TEXT_PREVIEW_CHARS = 100_000
 ALT_TEXT_MAX_CHARS = 160
 
 # ---------------------------------------------------------------------------
-# Attachment digests (background worker + Browse Digest button)
-# One model call stores both the short and the long digest.
+# Attachment digests (one model call stores both)
+#
+# Short digest — media.digest. A summary whose length follows the content.
+#   On get_messages, get_message_context, get_recent_activity, and search_messages.
+# Long digest — media.digest_detail. Full text, transcript, or a more detailed description.
+#   On search_messages only, beside the short one.
+#   DIGEST_LONG_MAX_TOKENS is a ceiling, not a target.
+# Ordinary reads omit the long one so a chat full of photos does not dump every
+# transcript into the tool result. A read never calls the model. It attaches a
+# digest only when the background pass has already stored one.
+#
+# The background pass keeps digests for the DIGEST_BACKFILL_PER_TYPE newest
+# downloaded files of each type (image, video, audio, document, gif, sticker).
+# Raise that number for a larger backfill. Every DIGEST_SCAN_INTERVAL_S it
+# looks again, so a file that lands later is picked up on the next check.
 # ---------------------------------------------------------------------------
 DIGEST_SHORT_WORDS_DEFAULT = 100
 DIGEST_SHORT_WORDS_MIN = 40
@@ -95,20 +108,39 @@ DIGEST_MAX_BYTES = 48 * 1024 * 1024
 DIGEST_MIN_BYTES = 64 * 1024
 DIGEST_TEXT_MAX_CHARS = 800_000  # document text sent to the model
 # Completion budget for the whole reply (short JSON + long JSON).
-# The long digest has no word cap; this is what stops it.
-DIGEST_LONG_MAX_TOKENS = 16_000
-DIGEST_LOOKBACK_HOURS_DEFAULT = 48.0
-DIGEST_LOOKBACK_HOURS_MIN = 1.0
-DIGEST_LOOKBACK_HOURS_MAX = 24.0 * 14  # 14 days
+# A ceiling, not a target. The model stops when the content is fully recorded.
+# qwen3.8-omni-flash can emit up to 131072 tokens; 100k leaves room for a long document.
+DIGEST_LONG_MAX_TOKENS = 100_000
+# Stickers now return both a short meaning and a longer description.
+DIGEST_STICKER_MAX_TOKENS = 4_000
 DIGEST_TIMEOUT_S_DEFAULT = 180.0
 DIGEST_TIMEOUT_S_MIN = 15.0
 DIGEST_AUDIO_TIMEOUT_S = 240.0
-DIGEST_SCAN_LIMIT = 80  # newest local files considered per tick
+# Long documents can take a while to copy out in full.
+DIGEST_LONG_TIMEOUT_S = 600.0
+DIGEST_SCAN_LIMIT = 80  # gallery page window, not the backfill
 DIGEST_SCAN_QUERY_CAP = 500
-DIGEST_SCAN_INTERVAL_S = 20.0
+DIGEST_SCAN_INTERVAL_S = 30.0
 DIGEST_START_DELAY_S = 5.0
 DIGEST_FAIL_BACKOFF_S = 900
 DIGEST_RETRY_BACKOFF_S = 120
+# Newest downloaded files of each digestable type to keep digested.
+# 10 is a prompt-review sample. Raise it to cover more of the library.
+DIGEST_BACKFILL_PER_TYPE = 10
+# Model calls in flight during one backfill pass.
+DIGEST_BACKFILL_PARALLEL = 4
+# A zip with this many files or fewer is opened, and each file is digested as
+# its own attachment with a from-zip flag. A larger zip is digested from the
+# file list only, so one archive cannot spawn hundreds of model calls.
+DIGEST_ZIP_MEMBER_LIMIT = 20
+# Uncompressed bytes read out of one zip. A zip bomb stops here.
+DIGEST_ZIP_MAX_UNCOMPRESSED_BYTES = 48 * 1024 * 1024
+# search_messages also matches this many digest rows whose long text contains the query.
+DIGEST_SEARCH_MATCH_CAP = 500
+# Chat language used for digest translation. English when the chat has no text.
+DIGEST_CHAT_LANGUAGE_DEFAULT = "English"
+DIGEST_CHAT_LANGUAGE_SAMPLE = 40
+DIGEST_CHAT_LANGUAGE_MAX_CHARS = 4_000
 
 # ---------------------------------------------------------------------------
 # Search index (background)

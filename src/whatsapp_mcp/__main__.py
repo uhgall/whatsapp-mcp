@@ -297,6 +297,7 @@ def main(argv: list[str] | None = None) -> None:
     log_lines = (
         f"\nHome:      http://127.0.0.1:{args.port}/"
         f"\nBrowse UI: http://127.0.0.1:{args.port}/browse"
+        f"\nMedia UI:  http://127.0.0.1:{args.port}/media"
     )
     if mcp.audit_logger is not None:
         log_lines += f"\nLogs UI:   http://127.0.0.1:{args.port}/logs (DB: {mcp.audit_logger.db_path})"

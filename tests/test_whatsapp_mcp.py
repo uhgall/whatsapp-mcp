@@ -479,6 +479,57 @@ def test_search_messages_and_context(sample_whatsapp_dir: Path) -> None:
     assert ctx["messages"][1]["is_target"] is True
 
 
+def _long_only_digest(message_id: int) -> dict:
+    """OCR text that does not appear in the message body or the short digest."""
+    return {
+        "content_hash": f"hash-{message_id}",
+        "model": "test/model",
+        "message_id": message_id,
+        "kind": "image",
+        "short_words": 40,
+        "short_fields": {"kind": "image", "text": "A photo of a door"},
+        "long_fields": {
+            "kind": "image",
+            "text": "Photo of a door. Text on the note: parcel locker 4491.",
+        },
+        "short_rendered": "A photo of a door",
+        "long_rendered": "Photo of a door. Text on the note: parcel locker 4491.",
+        "created_at": 1.0,
+    }
+
+
+def test_search_finds_words_that_are_only_in_the_long_digest(sample_whatsapp_dir: Path, tmp_path: Path) -> None:
+    from whatsapp_mcp.digest import DigestStore
+    from whatsapp_mcp.search_index import MessageSearchIndex
+
+    store = DigestStore(tmp_path / "digests.sqlite")
+    store.put(_long_only_digest(102))
+    store.put(_long_only_digest(401))  # status chat; search must ignore it
+    ids = store.search_message_ids("4491", model="test/model")
+    assert set(ids) == {102, 401}
+    assert set(store.search_message_ids("parcel 4491", model="test/model")) == {102, 401}
+    assert store.search_message_ids("4491 locker", model="test/model", exact_phrase=True) == []
+    assert set(store.search_message_ids("locker 4491", model="test/model", exact_phrase=True)) == {102, 401}
+    assert store.search_message_ids("parcel missingword", model="test/model") == []
+
+    repo = WhatsAppRepository(sample_whatsapp_dir)
+    found = repo.search_messages(query="4491", digest_message_ids=ids)
+    assert found["mode"] == "like"
+    assert [m["message_id"] for m in found["messages"]] == [102]
+    assert repo.search_messages(query="4491", chat_id=1, digest_message_ids=ids)["count"] == 1
+    assert repo.search_messages(query="4491", chat_id=3, digest_message_ids=ids)["count"] == 0
+    assert repo.search_messages(query="4491", message_type="image", digest_message_ids=ids)["count"] == 1
+    assert repo.search_messages(query="4491", message_type="text", digest_message_ids=ids)["count"] == 0
+    assert repo.search_messages(query="4491", starred_only=True, digest_message_ids=ids)["count"] == 0
+
+    index = MessageSearchIndex(tmp_path / "search_index.sqlite")
+    indexed = WhatsAppRepository(sample_whatsapp_dir, search_index=index)
+    assert index.sync(indexed.chat_db_path)["complete"] is True
+    fts = indexed.search_messages(query="4491", digest_message_ids=ids)
+    assert fts["mode"] == "fts"
+    assert [m["message_id"] for m in fts["messages"]] == [102]
+
+
 def test_fts_match_escaping_and_prefixes() -> None:
     from whatsapp_mcp.search_index import MessageSearchIndex
 
@@ -1717,13 +1768,15 @@ def test_home_dashboard_cloud_agent_copy_fields(sample_whatsapp_dir: Path, tmp_p
         assert 'data-copy="https://wa.example.com/mcp"' in local.text
         assert f'data-copy="{password}"' in local.text
         assert "Copy" in local.text
-        assert 'href="/browse"' in local.text and 'href="/logs"' in local.text
+        assert 'href="/browse"' in local.text and 'href="/media"' in local.text and 'href="/logs"' in local.text
         assert 'href="/health"' not in local.text
 
         # Public tunnel must not expose the human dashboard (copy fields stay on localhost).
         assert client.get("/", headers=remote).status_code == 404
         assert client.get("/logs", headers=remote).status_code == 404
         assert client.get("/browse", headers=remote).status_code == 404
+        assert client.get("/media", headers=remote).status_code == 404
+        assert client.get("/errors", headers=remote).status_code == 404
         assert client.get("/static/home.js", headers=remote).status_code == 404
 
 
@@ -1736,9 +1789,18 @@ def test_human_ui_not_published_on_tunnel(sample_whatsapp_dir: Path) -> None:
     with TestClient(app, client=("127.0.0.1", 55555)) as client:
         assert client.get("/", headers=local).status_code == 200
         assert client.get("/browse", headers=local).status_code == 200
+        assert client.get("/media", headers=local).status_code == 200
+        assert "Downloaded photos" in client.get("/media", headers=local).text
+        assert "Stickers" in client.get("/media", headers=local).text
+        assert client.get("/errors", headers=local).status_code == 200
+        assert client.get("/api/errors", headers=local).json()["items"] == []
         assert client.get("/logs", headers=local).status_code == 200
+        assert "Accessed Media" not in client.get("/logs", headers=local).text
+        media = client.get("/api/media", headers=local)
+        assert media.status_code == 200
+        assert "items" in media.json()
 
-        for path in ("/", "/browse", "/logs", "/logs/login", "/api/browse/catalog", "/api/logs", "/static/home.js"):
+        for path in ("/", "/browse", "/media", "/api/media", "/errors", "/api/errors", "/logs", "/logs/login", "/api/browse/catalog", "/api/logs", "/static/home.js"):
             assert client.get(path, headers=remote).status_code == 404
 
         api = client.post(

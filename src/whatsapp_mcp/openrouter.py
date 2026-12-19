@@ -13,7 +13,31 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_DIGEST_MODEL = "meta/muse-ember-1.1:free"
+DEFAULT_DIGEST_MODEL = "qwen/qwen3.8-omni-flash"
+
+
+def _message_text(message: dict[str, Any]) -> str:
+    """Read the assistant text. Some models return content as a list of parts."""
+    content = message.get("content")
+    if isinstance(content, str) and content.strip():
+        return content
+    if isinstance(content, list):
+        bits: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                bits.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text") or part.get("content") or ""
+                if isinstance(text, str):
+                    bits.append(text)
+        joined = "\n".join(bit for bit in bits if bit.strip())
+        if joined.strip():
+            return joined
+    for key in ("reasoning", "reasoning_content"):
+        value = message.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return content if isinstance(content, str) else ""
 
 
 @dataclass(frozen=True)
@@ -24,6 +48,7 @@ class ChatCompletionResult:
     tokens_out: int
     cost_usd: float
     latency_ms: float
+    finish_reason: str | None = None
 
 
 class OpenRouterError(RuntimeError):
@@ -98,17 +123,18 @@ class OpenRouterClient:
         latency_ms = (time.perf_counter() - t0) * 1000.0
 
         choices = data.get("choices") or []
-        text = ""
-        if choices:
-            msg = choices[0].get("message") or {}
-            content = msg.get("content")
-            text = content if isinstance(content, str) else ""
+        text = _message_text(choices[0].get("message") or {}) if choices else ""
         usage = data.get("usage") or {}
         tokens_in = int(usage.get("prompt_tokens") or 0)
         tokens_out = int(usage.get("completion_tokens") or 0)
         cost = usage.get("cost")
         cost_usd = float(cost) if isinstance(cost, (int, float)) else 0.0
 
+        finish = None
+        if choices:
+            finish = choices[0].get("finish_reason")
+            if not isinstance(finish, str):
+                finish = None
         return ChatCompletionResult(
             text=text,
             model=str(data.get("model") or model),
@@ -116,6 +142,7 @@ class OpenRouterClient:
             tokens_out=tokens_out,
             cost_usd=cost_usd,
             latency_ms=round(latency_ms, 1),
+            finish_reason=finish,
         )
 
     def transcribe(

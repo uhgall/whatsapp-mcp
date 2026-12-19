@@ -49,6 +49,7 @@ from whatsapp_mcp.audit_ui import (
 )
 from whatsapp_mcp.browse_ui import register_browse_routes
 from whatsapp_mcp.home_ui import register_home_route
+from whatsapp_mcp.media_ui import register_media_routes
 from whatsapp_mcp.db import (
     DEFAULT_INLINE_MAX_DIMENSION,
     DEFAULT_MAX_MEDIA_BYTES,
@@ -117,7 +118,7 @@ READ_ONLY_ANNOTATIONS = ToolAnnotations(
 
 
 class LocalhostOnlyUIMiddleware:
-    """Block human UIs (/ · /browse · /logs · /static) on the public tunnel; localhost only."""
+    """Block human UIs (/ · /browse · /media · /logs · /errors · /static) on the public tunnel; localhost only."""
 
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -654,6 +655,7 @@ def create_server(
             secret_verifier=secret_verifier,
         )
         register_browse_routes(mcp, repo, guard=mcp._viewer_guard)
+        register_media_routes(mcp, repo, digester, guard=mcp._viewer_guard)
         register_home_route(mcp, guard=mcp._viewer_guard, oauth_provider=oauth_provider, repo=repo)
     else:
         # Browse UI still useful without audit log (localhost-only when no verifier).
@@ -665,6 +667,7 @@ def create_server(
         if oauth_provider is not None:
             browse_guard.add_secret_verifier(oauth_provider.verify_password)
         register_browse_routes(mcp, repo, guard=browse_guard)
+        register_media_routes(mcp, repo, digester, guard=browse_guard)
         register_home_route(mcp, guard=browse_guard, oauth_provider=oauth_provider, repo=repo)
         mcp._viewer_guard = browse_guard
 
@@ -733,6 +736,11 @@ def create_server(
             sender: Optional filter by sender name, phone number, JID, or "me".
             include_system: Include system/group notices (default False).
             oldest_first: If True, paginate from the oldest matching message forward instead of newest backward.
+
+        Downloaded photos, videos, voice notes, stickers, and documents include
+        media.digest (the short summary) when one has already been
+        stored. The long digest (media.digest_detail, verbatim OCR or transcript)
+        is returned only by search_messages.
         """
         result = repo.get_messages(
             chat_id=chat_id,
@@ -763,7 +771,10 @@ def create_server(
         limit: int = SEARCH_DEFAULT,
         offset: int = 0,
     ) -> dict[str, Any]:
-        f"""Search WhatsApp messages (text and media captions) across all chats or within one chat.
+        f"""Search WhatsApp messages across all chats or within one chat.
+
+        Matches message text, media captions, and words stored in a media digest. A word that
+        appears only in the long digest (the OCR or the transcript) still finds that message.
 
         Default ``mode=auto`` uses a local full-text index: each term matches whole words or word
         prefixes ("invoic" finds "invoice"). Use ``mode="like"`` for exhaustive substring matching
@@ -784,6 +795,10 @@ def create_server(
             sort: "recent" (default, newest first) or "relevance" (BM25 ranking; full-text mode only).
             limit: Maximum results to return ({SEARCH_MIN}-{SEARCH_MAX}, default {SEARCH_DEFAULT}).
             offset: Pagination offset (default 0).
+
+        Each hit's downloaded media includes media.digest (the short summary)
+        and media.digest_detail (long: verbatim OCR or transcript, for finding
+        words inside the file) when a digest has already been stored.
         """
         result = repo.search_messages(
             query=query,
@@ -799,6 +814,11 @@ def create_server(
             sort=sort,
             limit=limit,
             offset=offset,
+            digest_message_ids=digester.store.search_message_ids(
+                query or "",
+                model=digester.config.model,
+                exact_phrase=exact_phrase,
+            ),
         )
         return digester.attach_to_result(result, include_long=True)
 
@@ -818,6 +838,9 @@ def create_server(
             before_count: Number of preceding messages to include ({CONTEXT_MIN}-{CONTEXT_MAX}, default {CONTEXT_DEFAULT}).
             after_count: Number of following messages to include ({CONTEXT_MIN}-{CONTEXT_MAX}, default {CONTEXT_DEFAULT}).
             include_system: Include system/group notices (default False).
+
+        Downloaded media includes media.digest (short) when one has already been
+        stored. The long digest is on search_messages.
         """
         result = repo.get_message_context(
             message_id=message_id,
@@ -854,6 +877,9 @@ def create_server(
             unread_only: If True, only include chats with unread messages.
             include_system: Include system/group notices (default False).
             limit: Maximum total messages to return across all chats ({RECENT_LIMIT_MIN}-{RECENT_LIMIT_MAX}, default {RECENT_LIMIT_DEFAULT}).
+
+        Downloaded media includes media.digest (short) when one has already been
+        stored. The long digest is on search_messages.
         """
         result = repo.get_recent_activity(
             hours=hours,
