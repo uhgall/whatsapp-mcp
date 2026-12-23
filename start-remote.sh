@@ -25,6 +25,16 @@ if [[ -z "${WHATSAPP_MCP_OAUTH_PASSWORD:-}" ]]; then
   exit 1
 fi
 
+# Validate the virtual environment before starting a tunnel. Never silently
+# fall back to a different Python when the dedicated interpreter was installed.
+if [[ -d "${WHATSAPP_MCP_RUNTIME_DIR:-$HOME/.local/share/whatsapp-mcp/runtime}" ]]; then
+  "$ROOT_DIR/scripts/ensure-fda-python.sh" --check >/dev/null
+fi
+if [[ ! -x "$ROOT_DIR/.venv/bin/python" ]]; then
+  echo "Missing virtual environment. Run ./scripts/ensure-fda-python.sh first." >&2
+  exit 1
+fi
+
 PORT="${WHATSAPP_MCP_PORT:-8765}"
 TUNNEL_MODE="${WHATSAPP_MCP_TUNNEL:-cloudflare}"
 # Existing installs that never set WHATSAPP_MCP_TUNNEL still use ngrok + PUBLIC_URL.
@@ -168,7 +178,7 @@ echo "  MCP URL:      ${PUBLIC_URL}/mcp"
 echo "  Dashboard:    http://127.0.0.1:${PORT}/  (localhost only — copy MCP name/URL/passphrase)"
 echo "  Activity Log: http://127.0.0.1:${PORT}/logs  (localhost only)"
 echo "  Health:       ${PUBLIC_URL}/health"
-echo "  Public UI:    not published (tunnel = MCP + OAuth + media only)"
+echo "  Public UI:    dashboard and viewers are local only"
 echo "  Tunnel:       ${TUNNEL_NAME}"
 echo "  OAuth state:  ${WHATSAPP_MCP_OAUTH_STATE_DB}"
 echo "  Audit log DB: ${WHATSAPP_MCP_AUDIT_LOG_DB}"
@@ -178,13 +188,6 @@ fi
 echo "  (Press Ctrl-C to stop whatsapp-mcp${TUNNEL_PID:+ and the tunnel})"
 echo "================================================================"
 
-# Prefer the venv entrypoint (stable path for macOS Full Disk Access).
-# `uv run` makes TCC attribute access to `uv`, which re-prompts after upgrades.
-VENV_BIN="$ROOT_DIR/.venv/bin/whatsapp-mcp"
-if [[ -x "$VENV_BIN" ]]; then
-  "$VENV_BIN" --transport streamable-http --host 127.0.0.1 --port "$PORT" &
-else
-  uv run whatsapp-mcp --transport streamable-http --host 127.0.0.1 --port "$PORT" &
-fi
+"$ROOT_DIR/.venv/bin/python" -I -m whatsapp_mcp --transport streamable-http --host 127.0.0.1 --port "$PORT" &
 SERVER_PID=$!
 wait "$SERVER_PID"

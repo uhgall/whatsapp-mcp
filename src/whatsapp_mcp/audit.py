@@ -22,6 +22,7 @@ from mcp.types import (
     AudioContent,
     BlobResourceContents,
     CallToolResult,
+    ContentBlock,
     EmbeddedResource,
     ImageContent,
     TextContent,
@@ -544,7 +545,7 @@ def _estimate_b64_decoded_bytes(b64_str: str) -> int:
 
 def _summarize_structured_payload(action: str, payload: dict[str, Any]) -> tuple[str, int | None]:
     if action == "list_chats":
-        chats = payload.get("chats")
+        chats = payload.get("rows", payload.get("chats"))
         if isinstance(chats, list):
             total = payload.get("total", len(chats))
             return f"{len(chats)} chats (of {total})", len(chats)
@@ -588,6 +589,32 @@ def _summarize_structured_payload(action: str, payload: dict[str, Any]) -> tuple
     return "OK", None
 
 
+def describe_blocks(blocks: list[ContentBlock]) -> list[dict[str, Any]]:
+    """Record extracted text literally and represent native media by descriptors only."""
+    out = []
+    for block in blocks:
+        if isinstance(block, TextContent):
+            out.append({"type": "text", "text": block.text})
+        elif isinstance(block, (AudioContent, ImageContent)):
+            out.append({
+                "type": block.type, "mime_type": block.mime_type,
+                "size_bytes": _estimate_b64_decoded_bytes(block.data), "preview_omitted": True,
+            })
+        elif isinstance(block, EmbeddedResource):
+            resource = block.resource
+            info = {"uri": str(resource.uri), "mime_type": resource.mime_type}
+            if isinstance(resource, BlobResourceContents):
+                out.append({
+                    **info, "type": "resource_blob", "preview_omitted": True,
+                    "size_bytes": _estimate_b64_decoded_bytes(resource.blob),
+                })
+            elif isinstance(resource, TextResourceContents):
+                out.append({**info, "type": "resource_text", "text": resource.text})
+        else:
+            out.append({"type": block.type, "preview_omitted": True})
+    return out
+
+
 def serialize_and_summarize_response(
     kind: str,
     action: str,
@@ -603,87 +630,16 @@ def serialize_and_summarize_response(
     items_returned: int | None = None
 
     if isinstance(result, CallToolResult):
-        if result.structured_content is not None and not result.is_error:
-            raw_json = json.dumps(result.structured_content, ensure_ascii=False, default=str)
-            total_bytes = len(raw_json.encode("utf-8"))
-            summary, items_returned = _summarize_structured_payload(action, result.structured_content)
-            return _cap_json(raw_json), summary, total_bytes, items_returned
-
-        blocks_out: list[dict[str, Any]] = []
-        media_meta: dict[str, Any] | None = None
-        parsed_first_dict: dict[str, Any] | None = None
-
-        for block in result.content:
-            if isinstance(block, TextContent):
-                text = block.text
-                total_bytes += len(text.encode("utf-8"))
-                parsed: Any = None
-                if text.startswith("{") or text.startswith("["):
-                    try:
-                        parsed = json.loads(text)
-                    except json.JSONDecodeError:
-                        parsed = None
-                if isinstance(parsed, dict) and parsed_first_dict is None:
-                    parsed_first_dict = parsed
-                    if action == "get_media":
-                        media_meta = parsed
-                blocks_out.append({"type": "text", "text": parsed if parsed is not None else text})
-            elif isinstance(block, ImageContent):
-                bsize = _estimate_b64_decoded_bytes(block.data)
-                total_bytes += bsize
-                blocks_out.append(
-                    {
-                        "type": "image",
-                        "mime_type": block.mime_type,
-                        "size_bytes": bsize,
-                        "preview_omitted": True,
-                    }
-                )
-            elif isinstance(block, AudioContent):
-                bsize = _estimate_b64_decoded_bytes(block.data)
-                total_bytes += bsize
-                blocks_out.append(
-                    {
-                        "type": "audio",
-                        "mime_type": block.mime_type,
-                        "size_bytes": bsize,
-                        "preview_omitted": True,
-                    }
-                )
-            elif isinstance(block, EmbeddedResource):
-                res = block.resource
-                if isinstance(res, BlobResourceContents):
-                    bsize = _estimate_b64_decoded_bytes(res.blob)
-                    total_bytes += bsize
-                    blocks_out.append(
-                        {
-                            "type": "resource_blob",
-                            "uri": str(res.uri),
-                            "mime_type": res.mime_type,
-                            "size_bytes": bsize,
-                            "preview_omitted": True,
-                        }
-                    )
-                elif isinstance(res, TextResourceContents):
-                    total_bytes += len(res.text.encode("utf-8"))
-                    blocks_out.append(
-                        {
-                            "type": "resource_text",
-                            "uri": str(res.uri),
-                            "mime_type": res.mime_type,
-                            "text": res.text,
-                        }
-                    )
-            else:
-                dumped = block.model_dump(mode="json") if hasattr(block, "model_dump") else str(block)
-                s = json.dumps(dumped, ensure_ascii=False, default=str)
-                total_bytes += len(s.encode("utf-8"))
-                blocks_out.append({"type": "other", "value": dumped})
-
+        source = result.structured_content
+        if source is None:
+            source = {"blocks": describe_blocks(result.content)}
+        total_bytes = sum(len(b.text.encode("utf-8")) for b in result.content if isinstance(b, TextContent))
+        total_bytes += sum(b.get("size_bytes", 0) for b in source.get("blocks", []))
+        media_meta = source.get("media_metadata")
         if result.is_error:
             err_text = next((b.text for b in result.content if isinstance(b, TextContent)), "Tool error")
             summary = f"Error: {err_text[:100]}"
-            stored_obj: Any = {"is_error": True, "blocks": blocks_out}
+            items_returned = 0
         elif action == "get_media" and media_meta is not None:
             status = media_meta.get("status", "ok")
             mime = media_meta.get("mime_type") or media_meta.get("message_type") or "media"
@@ -702,16 +658,12 @@ def serialize_and_summarize_response(
             else:
                 summary = f"Media {status}: {media_meta.get('note', '')[:80]}".strip()
                 items_returned = 0
-            stored_obj = {"media_metadata": media_meta, "blocks": blocks_out}
-        elif len(blocks_out) == 1 and isinstance(parsed_first_dict, dict):
-            summary, items_returned = _summarize_structured_payload(action, parsed_first_dict)
-            stored_obj = parsed_first_dict
         else:
-            summary = f"{len(blocks_out)} content block(s) · {_format_bytes(total_bytes)}"
-            stored_obj = {"blocks": blocks_out}
-
-        raw_json = json.dumps(stored_obj, ensure_ascii=False, default=str)
-        return _cap_json(raw_json), summary, total_bytes, items_returned
+            summary, items_returned = _summarize_structured_payload(action, source)
+        # A captured tool call must remain reproducible even when a transcript exceeds the
+        # legacy resource preview cap. The viewer fetches the source and text on expansion.
+        raw_json = json.dumps(source, ensure_ascii=False, separators=(",", ":"), default=str)
+        return raw_json, summary, total_bytes, items_returned
 
     # Resource read results: Iterable[ReadResourceContents]
     if kind == "resource" and isinstance(result, (list, tuple)):
@@ -842,6 +794,13 @@ class AuditLogger:
                 );
                 """
             )
+            # Serialize migrations across the HTTP and stdio processes sharing this log.
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(audit_events)")}
+            if "agent_texts_json" not in columns:
+                conn.execute("ALTER TABLE audit_events ADD COLUMN agent_texts_json TEXT")
+            if "renderer_version" not in columns:
+                conn.execute("ALTER TABLE audit_events ADD COLUMN renderer_version INTEGER")
         try:
             os.chmod(self.db_path, 0o600)
         except OSError:
@@ -855,6 +814,8 @@ class AuditLogger:
         action: str,
         arguments: dict[str, Any],
         response_json: str,
+        agent_texts: list[str] | None = None,
+        renderer_version: int | None = None,
         response_summary: str,
         response_bytes: int,
         items_returned: int | None,
@@ -880,8 +841,8 @@ class AuditLogger:
                         request_json, request_summary,
                         response_json, response_summary,
                         response_bytes, items_returned,
-                        duration_ms, status, error_message
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        duration_ms, status, error_message, agent_texts_json, renderer_version
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         ts,
@@ -901,6 +862,8 @@ class AuditLogger:
                         round(float(duration_ms), 2),
                         status,
                         error_message,
+                        json.dumps(agent_texts, ensure_ascii=False) if agent_texts is not None else None,
+                        renderer_version,
                     ),
                 )
                 return int(cur.lastrowid or 0)
@@ -925,6 +888,8 @@ class AuditLogger:
             "request": _parse_json(row["request_json"]),
             "request_summary": row["request_summary"],
             "response": _parse_json(row["response_json"]),
+            "agent_texts": _parse_json(row["agent_texts_json"]) if row["agent_texts_json"] else None,
+            "renderer_version": row["renderer_version"],
             "response_summary": row["response_summary"],
             "response_bytes": row["response_bytes"],
             "items_returned": row["items_returned"],
@@ -942,6 +907,8 @@ class AuditLogger:
         query: str | None = None,
         hours: float | None = None,
         media_only: bool = False,
+        summaries_only: bool = False,
+        event_id: int | None = None,
         limit: int = AUDIT_LIST_DEFAULT,
         offset: int = 0,
     ) -> dict[str, Any]:
@@ -954,6 +921,9 @@ class AuditLogger:
             cutoff = time.time() - (hours * 3600.0)
             where.append("timestamp >= ?")
             params.append(cutoff)
+        if event_id is not None:
+            where.append("id = ?")
+            params.append(event_id)
         if media_only:
             where.append("action IN ('get_media', 'media_url_fetch')")
         if agent_id:
@@ -971,18 +941,25 @@ class AuditLogger:
                 "(agent_name LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' "
                 "OR request_summary LIKE ? ESCAPE '\\' OR request_json LIKE ? ESCAPE '\\' "
                 "OR response_summary LIKE ? ESCAPE '\\' OR response_json LIKE ? ESCAPE '\\' "
+                "OR agent_texts_json LIKE ? ESCAPE '\\' "
                 "OR COALESCE(error_message, '') LIKE ? ESCAPE '\\')"
             )
-            params.extend([like] * 7)
+            params.extend([like] * 8)
 
         where_sql = ("WHERE " + " AND ".join(where)) if where else ""
         with self._connect() as conn:
             total = conn.execute(
                 f"SELECT COUNT(*) FROM audit_events {where_sql}", params
             ).fetchone()[0]
+            fields = "*" if not summaries_only else (
+                "id, timestamp, timestamp_iso, agent_id, agent_name, agent_source, agent_meta_json, "
+                "kind, action, request_json, request_summary, response_summary, response_bytes, "
+                "items_returned, duration_ms, status, error_message, renderer_version, "
+                "NULL AS agent_texts_json, 'null' AS response_json"
+            )
             rows = conn.execute(
                 f"""
-                SELECT * FROM audit_events
+                SELECT {fields} FROM audit_events
                 {where_sql}
                 ORDER BY timestamp DESC, id DESC
                 LIMIT ? OFFSET ?

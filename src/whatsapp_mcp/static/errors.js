@@ -30,6 +30,8 @@
     const detail = item.detail
       ? "<details><summary>Detail</summary><pre class=\"err-detail\">" + esc(item.detail) + "</pre></details>"
       : "";
+    const resolution = item.handled_by === "digest" ? "Resolved automatically · Digest saved" : "Marked handled";
+    const handled = item.handled ? " · " + resolution + " " + when(item.handled_at) : "";
     const label = item.handled ? "Reopen" : "Mark handled";
     const next = item.handled ? "false" : "true";
     const mid = item.message_id ? "message " + item.message_id + " · " : "";
@@ -38,7 +40,7 @@
         '<div class="err-top">' +
           '<div>' +
             '<div class="err-summary">' + esc(item.summary) + badge + "</div>" +
-            '<div class="err-meta">' + esc(mid) + "last seen " + esc(when(item.last_seen)) + "</div>" +
+            '<div class="err-meta">' + esc(mid) + "last seen " + esc(when(item.last_seen) + handled) + "</div>" +
           "</div>" +
           '<button type="button" class="ghost" data-id="' + esc(item.id) + '" data-handled="' + next + '">' +
             label +

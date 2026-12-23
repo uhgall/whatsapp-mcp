@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -27,8 +26,9 @@ from whatsapp_mcp.limits import (
     RECENT_HOURS_DEFAULT,
     RECENT_LIMIT_DEFAULT,
     SEARCH_DEFAULT,
+    STATS_TOP_CHATS_DEFAULT,
 )
-from whatsapp_mcp.audit_ui import LOGOUT_FORM, VIEWER_API_HEADERS, VIEWER_HTML_HEADERS, ViewerAuthGuard
+from whatsapp_mcp.audit_ui import VIEWER_API_HEADERS, VIEWER_HTML_HEADERS, ViewerAuthGuard
 from whatsapp_mcp.media_urls import attachment_response, safe_media_filename
 from whatsapp_mcp.ui_assets import load_page
 
@@ -55,19 +55,23 @@ TOOL_CATALOG: list[dict[str, Any]] = [
                 "name": "chat_type",
                 "label": "Type",
                 "type": "select",
-                "options": ["all", "direct", "group", "broadcast", "channel"],
+                "options": ["all", "direct", "group", "community", "broadcast", "channel", "status"],
                 "default": "all",
             },
             {"name": "only_unread", "label": "Unread only", "type": "checkbox"},
+            {"name": "include_archived", "label": "Include archived", "type": "checkbox", "default": True},
+            {"name": "include_preview", "label": "Message previews", "type": "checkbox", "default": True},
             {"name": "limit", "label": "Limit", "type": "number", "default": BROWSE_CHATS_DEFAULT},
+            {"name": "offset", "label": "Offset", "type": "number", "hidden": True},
         ],
     },
     {
         "id": "get_messages",
         "label": "Read thread",
-        "blurb": "Load messages for one chat.",
+        "blurb": "Read a chat by ID or WhatsApp JID.",
         "fields": [
-            {"name": "chat_id", "label": "Chat ID", "type": "number", "required": True},
+            {"name": "chat_id", "label": "Chat ID", "type": "number"},
+            {"name": "jid", "label": "JID", "type": "text"},
             {"name": "limit", "label": "Limit", "type": "number", "default": MESSAGES_DEFAULT},
             {"name": "offset", "label": "Offset", "type": "number", "default": 0},
             {"name": "after", "label": "After (ISO date)", "type": "text"},
@@ -82,9 +86,10 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "label": "Search",
         "blurb": "Full-text search across chats (word prefixes); 'like' mode for substrings.",
         "fields": [
-            {"name": "query", "label": "Query", "type": "text", "required": True},
+            {"name": "query", "label": "Query", "type": "text"},
             {"name": "chat_id", "label": "Chat ID (optional)", "type": "number"},
-            {"name": "mode", "label": "Mode", "type": "select", "options": ["auto", "like"], "default": "auto"},
+            {"name": "jid", "label": "JID", "type": "text"},
+            {"name": "mode", "label": "Mode", "type": "select", "options": ["auto", "fts", "like"], "default": "auto"},
             {"name": "sort", "label": "Sort", "type": "select", "options": ["recent", "relevance"], "default": "recent"},
             {"name": "exact_phrase", "label": "Exact phrase", "type": "checkbox"},
             {"name": "sender", "label": "Sender", "type": "text"},
@@ -93,6 +98,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
             {"name": "message_type", "label": "Type", "type": "text"},
             {"name": "starred_only", "label": "Starred only", "type": "checkbox"},
             {"name": "limit", "label": "Limit", "type": "number", "default": SEARCH_DEFAULT},
+            {"name": "offset", "label": "Offset", "type": "number", "default": 0},
         ],
     },
     {
@@ -130,8 +136,9 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         "blurb": "Cross-chat digest for the last N hours.",
         "fields": [
             {"name": "hours", "label": "Hours", "type": "number", "default": RECENT_HOURS_DEFAULT},
-            {"name": "unread_only", "label": "Unread only", "type": "checkbox"},
+            {"name": "only_unread", "label": "Unread only", "type": "checkbox"},
             {"name": "limit", "label": "Limit", "type": "number", "default": RECENT_LIMIT_DEFAULT},
+            {"name": "include_system", "label": "Include system", "type": "checkbox"},
         ],
     },
     {
@@ -144,12 +151,22 @@ TOOL_CATALOG: list[dict[str, Any]] = [
         ],
     },
     {
+        "id": "get_stats",
+        "label": "Statistics",
+        "blurb": "Message counts, date range and most active chats.",
+        "fields": [
+            {"name": "top_chats", "label": "Top chats", "type": "number", "default": STATS_TOP_CHATS_DEFAULT},
+            {"name": "after", "label": "After", "type": "text"},
+            {"name": "before", "label": "Before", "type": "text"},
+        ],
+    },
+    {
         "id": "digest_media",
         "label": "Digest",
         "blurb": "Summarize an attachment via OpenRouter (image, video, audio, PDF, docs).",
         "fields": [
             {"name": "message_id", "label": "Message ID", "type": "number", "required": True},
-            {"name": "short_words", "label": "Short digest words", "type": "number", "default": DIGEST_SHORT_WORDS_DEFAULT},
+            {"name": "short_words", "label": "Maximum summary words", "type": "number", "default": DIGEST_SHORT_WORDS_DEFAULT},
             {"name": "focus", "label": "Focus (optional)", "type": "text"},
             {"name": "force", "label": "Force refresh", "type": "checkbox"},
         ],
@@ -157,11 +174,11 @@ TOOL_CATALOG: list[dict[str, Any]] = [
 ]
 
 _CATALOG_BY_ID = {t["id"]: t for t in TOOL_CATALOG}
-_INT_FIELDS = {"limit", "offset", "before_count", "after_count", "short_words"}
+_INT_FIELDS = {"top_chats", "limit", "offset", "before_count", "after_count", "short_words"}
 
 
-def render_browse_html(*, show_logout: bool = False) -> str:
-    return load_page("browse.html", logout=LOGOUT_FORM if show_logout else "")
+def render_browse_html(*, request: Request | None = None, show_logout: bool = False) -> str:
+    return load_page("browse.html", request=request, show_logout=show_logout)
 
 
 def coerce_tool_args(name: str, raw: dict[str, Any]) -> dict[str, Any]:
@@ -170,6 +187,8 @@ def coerce_tool_args(name: str, raw: dict[str, Any]) -> dict[str, Any]:
     if tool is None:
         raise ValueError(f"Unknown tool '{name}'")
     fields = {f["name"]: f for f in tool["fields"]}
+    if name == "get_recent_activity" and "unread_only" in raw and "only_unread" not in raw:
+        raw = {**raw, "only_unread": raw["unread_only"]}
     out: dict[str, Any] = {}
     for key, val in raw.items():
         spec = fields.get(key)
@@ -193,10 +212,9 @@ def coerce_tool_args(name: str, raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _parse_get_media_blocks(blocks: list[Any], message_id: int, thumbnail: bool) -> dict[str, Any]:
-    """Turn get_media content blocks (metadata JSON + optional extracted text) into a browser payload."""
-    texts = [b.text for b in blocks if isinstance(b, TextContent)]
-    meta: dict[str, Any] = json.loads(texts[0]) if texts else {}
+def _media_view(source: dict[str, Any], message_id: int, thumbnail: bool) -> dict[str, Any]:
+    """Use the original metadata and extracted text without parsing the agent's response."""
+    meta = source["media_metadata"]
     preview_url = f"/api/browse/media/{message_id}" + ("?thumbnail=1" if thumbnail else "")
     payload: dict[str, Any] = {
         "status": meta.get("status"),
@@ -205,8 +223,10 @@ def _parse_get_media_blocks(blocks: list[Any], message_id: int, thumbnail: bool)
         "preview_url": preview_url,
         "download_url": f"/api/browse/media/{message_id}?download=1" + ("&thumbnail=1" if thumbnail else ""),
     }
-    if len(texts) > 1:
-        payload["text_content"] = texts[1][:BROWSE_TEXT_PREVIEW_CHARS]
+    for block in source["blocks"]:
+        if block["type"] == "text":
+            payload["text_content"] = block["text"][:BROWSE_TEXT_PREVIEW_CHARS]
+            break
     if meta.get("note"):
         payload["note"] = meta["note"]
     return payload
@@ -243,29 +263,29 @@ def mcp_tool_runner(mcp: MCPServer) -> ToolRunner:
     return run
 
 
-async def run_browse_tool(runner: ToolRunner, name: str, args: dict[str, Any], agent: AgentIdentity) -> Any:
+async def run_browse_tool(
+    runner: ToolRunner, name: str, args: dict[str, Any], agent: AgentIdentity
+) -> dict[str, Any]:
     if name == "get_media":
-        mcp_args = {
+        # Previews stream from /api/browse/media. Record the arguments actually used.
+        args = {
             "message_id": args["message_id"],
             "thumbnail": bool(args.get("thumbnail")),
-            # Previews stream from /api/browse/media; only metadata and extracted text are needed here.
             "include_image_content": False,
             "include_binary_base64": False,
         }
-        result = await runner(name, mcp_args, agent)
-        _raise_if_error(result)
-        return _parse_get_media_blocks(list(result.content), args["message_id"], mcp_args["thumbnail"])
-
     result = await runner(name, args, agent)
     _raise_if_error(result)
-    if result.structured_content is not None:
-        sc = result.structured_content
-        return sc.get("result", sc) if isinstance(sc, dict) and set(sc) == {"result"} else sc
-    texts = [b.text for b in result.content if isinstance(b, TextContent)]
-    try:
-        return json.loads(texts[0]) if texts else None
-    except json.JSONDecodeError:
-        return {"text": "\n".join(texts)}
+    source = result.structured_content
+    payload = {
+        "arguments": args,
+        "result": source,
+        "agent_texts": [b.text for b in result.content if isinstance(b, TextContent)] or None,
+    }
+    if name == "get_media":
+        payload["source"] = source
+        payload["result"] = _media_view(source, args["message_id"], args["thumbnail"])
+    return payload
 
 
 def _raise_if_error(result: Any) -> None:
@@ -312,7 +332,7 @@ def browse_routes(
         ok, is_remote = guard.is_authorized(request)
         if not ok:
             return _unauthorized(is_html=True)
-        return HTMLResponse(render_browse_html(show_logout=is_remote), headers=VIEWER_HTML_HEADERS)
+        return HTMLResponse(render_browse_html(request=request, show_logout=is_remote), headers=VIEWER_HTML_HEADERS)
 
     async def api_catalog(request: Request) -> Response:
         ok, _ = guard.is_authorized(request)
@@ -353,7 +373,7 @@ def browse_routes(
                 headers=VIEWER_API_HEADERS,
             )
         return JSONResponse(
-            {"name": name, "arguments": args, "result": result, "duration_ms": elapsed()},
+            {"name": name, **result, "duration_ms": elapsed()},
             headers=VIEWER_API_HEADERS,
         )
 

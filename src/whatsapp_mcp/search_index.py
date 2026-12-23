@@ -12,6 +12,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
+from whatsapp_mcp.digest_store import DigestSource
 from whatsapp_mcp.db import looks_like_blob, sanitize_whatsapp_text
 from whatsapp_mcp.limits import (
     SEARCH_INDEX_BATCH,
@@ -24,20 +25,21 @@ logger = logging.getLogger(__name__)
 DEFAULT_SEARCH_INDEX_PATH = Path("~/.config/whatsapp-mcp/search_index.sqlite").expanduser()
 
 # Bump when the FTS table layout or tokenizer changes; mismatches trigger a full rebuild.
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 
 _BATCH_SIZE = SEARCH_INDEX_BATCH
 _REFRESH_INTERVAL_SECONDS = SEARCH_INDEX_REFRESH_S
 _RECONCILE_INTERVAL_SECONDS = SEARCH_INDEX_RECONCILE_S
 
 _SOURCE_FILTER = "cs.ZREMOVED = 0 AND cs.ZSESSIONTYPE != 3"
-_SOURCE_SELECT = f"""
+_SOURCE_SELECT = """
     SELECT m.Z_PK, m.ZCHATSESSION, m.ZMESSAGEDATE, m.ZMESSAGETYPE,
-           m.ZSTARRED, m.ZTEXT, mi.ZTITLE
+           m.ZSTARRED, m.ZTEXT, mi.ZTITLE, {fields}
     FROM ZWAMESSAGE m
     JOIN ZWACHATSESSION cs ON m.ZCHATSESSION = cs.Z_PK
     LEFT JOIN ZWAMEDIAITEM mi ON m.ZMEDIAITEM = mi.Z_PK
-    WHERE {_SOURCE_FILTER}
+    {join}
+    WHERE {source_filter}
 """
 
 
@@ -64,7 +66,17 @@ class MessageSearchIndex:
     chats are applied by ``reconcile``. ``start_background`` runs both periodically.
     """
 
-    def __init__(self, db_path: str | Path | None = None) -> None:
+    def __init__(self, db_path: str | Path | None = None, *, digests: DigestSource | None = None) -> None:
+        self.digests = digests
+        self._select = _SOURCE_SELECT.format(
+            fields=(
+                "dc.short, dc.original, dc.translation"
+                if digests
+                else "NULL AS short, NULL AS original, NULL AS translation"
+            ),
+            join=digests.join if digests else "",
+            source_filter=_SOURCE_FILTER,
+        )
         self.db_path = Path(db_path or DEFAULT_SEARCH_INDEX_PATH).expanduser()
         if not self.db_path.parent.exists():
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -109,15 +121,22 @@ class MessageSearchIndex:
             src.row_factory = sqlite3.Row
             src.execute("PRAGMA query_only = ON")
             src.execute("PRAGMA busy_timeout = 5000")
+            if self.digests:
+                self.digests.attach(src)
             yield src
 
     def _init_db(self) -> None:
         with self._db() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-            if self._get_meta(conn, "schema_version") != SCHEMA_VERSION:
+            identity = self.digests.identity if self.digests else ""
+            if (
+                self._get_meta(conn, "schema_version") != SCHEMA_VERSION
+                or self._get_meta(conn, "digest_source") != identity
+            ):
                 conn.execute("DROP TABLE IF EXISTS msg_fts")
                 conn.execute("DELETE FROM meta")
                 self._set_meta(conn, "schema_version", SCHEMA_VERSION)
+                self._set_meta(conn, "digest_source", identity)
             conn.execute(
                 """
                 CREATE VIRTUAL TABLE IF NOT EXISTS msg_fts USING fts5(
@@ -156,7 +175,9 @@ class MessageSearchIndex:
 
     @classmethod
     def _row_payload(cls, r: sqlite3.Row) -> tuple[Any, ...] | None:
-        body = cls._indexable_body(r["ZTEXT"], r["ZTITLE"])
+        body = "\n".join(part for part in (
+            cls._indexable_body(r["ZTEXT"],r["ZTITLE"]),r["short"],r["original"],r["translation"]
+        ) if part)
         if not body:
             return None
         return (
@@ -229,11 +250,28 @@ class MessageSearchIndex:
                 last_pk = 0
                 rebuilt = True
 
+            if self.digests:
+                # A digest may arrive after the message was indexed. Re-index only changed
+                # links, including previously empty captions. Never cap matching messages.
+                revision = int(self._get_meta(idx, "digest_revision") or 0)
+                high = src.execute("SELECT coalesce(max(revision),0) FROM media_cache.message_digests").fetchone()[
+                    0
+                ]
+                if high > revision and last_pk:
+                    changes = src.execute(
+                        f"{self._select} AND dl.revision > ? AND dl.revision <= ? AND m.Z_PK <= ?",
+                        (revision, high, last_pk),
+                    )
+                    while rows := changes.fetchmany(_BATCH_SIZE):
+                        idx.executemany("DELETE FROM msg_fts WHERE rowid=?", [(r["Z_PK"],) for r in rows])
+                        self._insert(idx, [p for r in rows if (p := self._row_payload(r)) is not None])
+                self._set_meta(idx, "digest_revision", str(high))
+
             batches = 0
             while max_batches is None or batches < max_batches:
                 batches += 1
                 rows = src.execute(
-                    f"{_SOURCE_SELECT} AND m.Z_PK > ? ORDER BY m.Z_PK ASC LIMIT ?",
+                    f"{self._select} AND m.Z_PK > ? ORDER BY m.Z_PK ASC LIMIT ?",
                     (last_pk, _BATCH_SIZE),
                 ).fetchall()
                 if rows:
@@ -277,7 +315,7 @@ class MessageSearchIndex:
             lo = 0
             while lo < last_pk:
                 rows = src.execute(
-                    f"{_SOURCE_SELECT} AND m.Z_PK > ? AND m.Z_PK <= ? ORDER BY m.Z_PK ASC LIMIT ?",
+                    f"{self._select} AND m.Z_PK > ? AND m.Z_PK <= ? ORDER BY m.Z_PK ASC LIMIT ?",
                     (lo, last_pk, _BATCH_SIZE),
                 ).fetchall()
                 hi = int(rows[-1]["Z_PK"]) if len(rows) == _BATCH_SIZE else last_pk

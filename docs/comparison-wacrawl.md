@@ -155,7 +155,7 @@ OURS
 7. **Optional sidecar FTS / mirror archive** — **Done** (incremental FTS5 sidecar; not a full durable archive / iPhone history).
 
 8. **Local voice transcription (opt-in)** — **partial**  
-   `digest_media` summarizes voice notes via OpenRouter (native audio on muse-ember, Whisper STT fallback). Still TODO: persist transcripts and join them into `search_messages` (local Whisper/MLX optional).
+   Voice notes use the configured OpenRouter model with a speech-to-text fallback. Completed transcripts are saved locally and indexed by `search_messages`. Generation runs through Browse or the optional background worker. On-device transcription remains open.
 
 9. **Attachment finder that merges “just arrived”** — **TODO**  
    Even though we’re live-by-default, a dedicated `find_attachments(chat, type, contains, since)` with good ranking matches their “show me the PDF Laura sent” UX better than generic `search_messages` + `get_media`.

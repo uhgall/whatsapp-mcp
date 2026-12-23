@@ -6,20 +6,17 @@
   <title>WhatsApp MCP · Browse</title>
   <link rel="stylesheet" href="/static/common.css" />
   <link rel="stylesheet" href="/static/browse.css" />
+  <link rel="stylesheet" href="/static/chat-list.css" />
+  <link rel="stylesheet" href="/static/response.css" />
 </head>
 <body>
-  <header>
-    <div>
+  <header class="viewer-header">
+    <div class="brand-icon" aria-hidden="true">W</div>
+    <div class="viewer-title">
       <h1>WhatsApp MCP · Browse</h1>
-      <div class="sub">Read chats the same way agents do — without losing your place</div>
+      <div class="brand-sub">Read chats the same way agents do — without losing your place</div>
     </div>
-    <nav>
-      <a class="pill" href="/">Home</a>
-      <a class="pill" href="/media">Media</a>
-      <a class="pill" href="/logs">Activity log</a>
-      <a class="pill" href="/errors">Errors</a>
-      <!--LOGOUT-->
-    </nav>
+    <!--NAVIGATION-->
   </header>
   <div class="layout">
     <aside class="side">
@@ -39,14 +36,14 @@
           <div class="title" id="threadTitle">Pick a chat or run a tool</div>
         </div>
         <div class="meta" id="resultMeta"></div>
+        <div id="responseTabs"></div>
       </div>
+      <div id="responseView"></div>
       <div class="feed" id="resultView"><div class="empty">Chats load on the left — click one to read the thread here.</div></div>
-      <details class="rawbox">
-        <summary>Raw JSON</summary>
-        <pre class="raw" id="rawJson">{}</pre>
-      </details>
     </section>
   </div>
+  <script src="/static/chat-list.js"></script>
+  <script src="/static/response.js"></script>
   <script src="/static/browse.js"></script>
 </body>
 </html>

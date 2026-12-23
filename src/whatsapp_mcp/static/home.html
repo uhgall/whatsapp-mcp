@@ -8,24 +8,14 @@
   <link rel="stylesheet" href="/static/home.css" />
 </head>
 <body class="dash-body">
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="brand">
-        <div class="brand-icon" aria-hidden="true">W</div>
-        <div>
-          <h1>WhatsApp for AI</h1>
-          <div class="brand-sub">Read-only local bridge · Dashboard</div>
-        </div>
-      </div>
-      <nav class="topnav" aria-label="Main tools">
-        <!--TOP_STATUS-->
-        <a class="nav-btn" href="/browse">Browse chats</a>
-        <a class="nav-btn" href="/media">Media</a>
-        <a class="nav-btn" href="/logs">Activity log</a>
-        <a class="nav-btn" href="/errors">Errors</a>
-        <!--LOGOUT-->
-      </nav>
+  <header class="viewer-header">
+    <div class="brand-icon" aria-hidden="true">W</div>
+    <div class="viewer-title">
+      <h1>WhatsApp for AI</h1>
+      <div class="brand-sub">Read-only local bridge · Dashboard</div>
     </div>
+    <!--TOP_STATUS-->
+    <!--NAVIGATION-->
   </header>
 
   <main class="dash-wrap">
@@ -56,14 +46,6 @@
         </div>
         <span class="dest-go">Open Activity log →</span>
       </a>
-      <a class="dest-card" href="#connect">
-        <div class="dest-copy">
-          <div class="dest-eyebrow">Get started</div>
-          <h3>Connect a cloud AI app</h3>
-          <p>Copy the connector name, server address, and approval passphrase to link ChatGPT, Claude, or Muse.</p>
-        </div>
-        <span class="dest-go">Jump to setup →</span>
-      </a>
       <a class="dest-card" href="#how">
         <div class="dest-copy">
           <div class="dest-eyebrow">Overview</div>
@@ -74,16 +56,7 @@
       </a>
     </section>
 
-    <!--STATS-->
-
-    <div class="main-grid">
-      <div class="col-left">
-        <!--SETUP-->
-      </div>
-      <div class="col-right">
-        <!--ACTIVITY-->
-      </div>
-    </div>
+    <!--SETUP-->
 
     <!--HOW-->
 
@@ -92,7 +65,7 @@
     <!--TOOL_DESCRIPTIONS-->
 
     <footer class="dash-foot">
-      Local dashboard only (<code>127.0.0.1</code>) — your public web tunnel only exposes the AI connector address, sign-in flow, and signed photo links.
+      This dashboard is local to your Mac (<code>127.0.0.1</code>). The tunnel carries the AI connector and sign-in flow. Signed photo links are optional.
     </footer>
   </main>
 

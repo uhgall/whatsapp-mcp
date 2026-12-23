@@ -4,43 +4,35 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>WhatsApp MCP · Activity Log</title>
+  <link rel="stylesheet" href="/static/common.css" />
   <link rel="stylesheet" href="/static/logs.css" />
+  <link rel="stylesheet" href="/static/chat-list.css" />
+  <link rel="stylesheet" href="/static/response.css" />
 </head>
 <body>
+  <header class="viewer-header">
+    <div class="brand-icon" aria-hidden="true">W</div>
+    <div class="viewer-title">
+      <h1>WhatsApp MCP · Activity Log</h1>
+      <div class="brand-sub"><span id="dbPathLabel">Audit viewer</span> · <span id="lastUpdated">Loading…</span></div>
+    </div>
+    <!--NAVIGATION-->
+  </header>
   <div class="wrap">
-    <div class="topbar">
-      <div class="brand">
-        <div class="brand-icon">W</div>
-        <div>
-          <h1>WhatsApp MCP · Activity Log</h1>
-          <div class="brand-sub">
-            <span id="dbPathLabel">Audit viewer</span>
-            <span>·</span>
-            <span id="lastUpdated">Loading…</span>
-          </div>
-        </div>
+    <div class="controls">
+      <div class="seg" id="rangeSeg" role="group" aria-label="Time range">
+        <button data-hours="1">1h</button>
+        <button data-hours="24" class="active">24h</button>
+        <button data-hours="168">7d</button>
+        <button data-hours="720">30d</button>
+        <button data-hours="0">All</button>
       </div>
-      <div class="controls">
-        <div class="seg" id="rangeSeg" role="group" aria-label="Time range">
-          <button data-hours="1">1h</button>
-          <button data-hours="24" class="active">24h</button>
-          <button data-hours="168">7d</button>
-          <button data-hours="720">30d</button>
-          <button data-hours="0">All</button>
-        </div>
-        <button id="liveBtn" class="btn btn-live on" title="Toggle auto-refresh every 5s">
-          <span class="pulse-dot"></span> Live
-        </button>
-        <button id="refreshBtn" class="btn" title="Refresh now">Refresh</button>
-        <button id="exportBtn" class="btn" title="Download JSON log">Export</button>
-        <button id="clearBtn" class="btn btn-danger" title="Clear all audit events">Clear</button>
-        <button id="themeBtn" class="btn btn-ghost" title="Toggle light/dark theme">Light</button>
-        <a class="btn" href="/" title="Home">Home</a>
-        <a class="btn" href="/browse" title="Open thread browser / tool playground">Browse</a>
-        <a class="btn" href="/media" title="Downloaded media and digests">Media</a>
-        <a class="btn" href="/errors" title="Digest errors">Errors</a>
-        <!--LOGOUT-->
-      </div>
+      <button id="liveBtn" class="btn btn-live" aria-pressed="false" title="Toggle auto-refresh every 5s">
+        <span class="pulse-dot"></span> Live
+      </button>
+      <button id="refreshBtn" class="btn" title="Refresh now">Refresh</button>
+      <button id="exportBtn" class="btn" title="Download JSON log">Export</button>
+      <button id="clearBtn" class="btn btn-danger" title="Clear all audit events">Clear</button>
     </div>
 
     <div class="kpi-grid">
@@ -66,17 +58,6 @@
       </div>
     </div>
 
-    <div class="sec-head">
-      <div class="sec-title">
-        Per-Agent Breakdown
-        <span class="pill" id="agentCountPill">0 agents</span>
-      </div>
-      <button id="clearAgentFilter" class="pill pill-clear" style="display:none">
-        Showing: <span id="activeAgentLabel"></span> ×
-      </button>
-    </div>
-    <div class="agents-grid" id="agentsGrid"></div>
-
     <div class="chart-card">
       <div class="chart-head">
         <div class="sec-title" style="margin:0">Activity Timeline</div>
@@ -95,8 +76,20 @@
 
     <div class="sec-head">
       <div class="sec-title">
+        Per-Agent Breakdown
+        <span class="pill" id="agentCountPill">0 agents</span>
+      </div>
+      <button id="clearAgentFilter" class="pill pill-clear" style="display:none">
+        Showing: <span id="activeAgentLabel"></span> ×
+      </button>
+    </div>
+    <div class="agents-grid" id="agentsGrid"></div>
+
+    <div class="sec-head">
+      <div class="sec-title">
         Request &amp; Response Feed
         <span class="pill" id="eventsCountPill">0 events</span>
+        <button id="revokedPillBtn" class="pill pill-clear" style="display:none;color:var(--danger);border-color:rgba(248,113,113,0.35);background:var(--danger-soft)" title="View or restore revoked media URLs"></button>
       </div>
     </div>
 
@@ -140,6 +133,24 @@
     </div>
   </div>
 
+  <!-- Revoked Media Links Modal -->
+  <div class="modal-backdrop" id="revokedModal" role="dialog" aria-modal="true" aria-labelledby="revokedModalTitle">
+    <div class="modal-box compact">
+      <div class="modal-head">
+        <h2 id="revokedModalTitle">Revoked Media Links</h2>
+        <button class="modal-close" id="closeRevokedBtn" title="Close (Esc)">×</button>
+      </div>
+      <div class="modal-body" id="revokedListBody"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite">
+    <span id="toastMsg"></span>
+    <button type="button" class="toast-undo" id="toastUndoBtn" style="display:none">Restore link</button>
+  </div>
+
+<script src="/static/chat-list.js"></script>
+  <script src="/static/response.js"></script>
 <script src="/static/logs.js"></script>
 </body>
 </html>

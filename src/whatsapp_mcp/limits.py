@@ -14,6 +14,10 @@ from __future__ import annotations
 CHATS_DEFAULT = 25
 CHATS_MIN = 1
 CHATS_MAX = 200
+CHAT_MEMBER_LIMIT = 10
+CHAT_PREVIOUS_LIMIT = 3
+CHAT_PREVIOUS_MINUTES = 60
+CHAT_PREVIEW_CHARS = 400
 # Browse "Chats" form starts higher than the MCP default so a human sees more.
 BROWSE_CHATS_DEFAULT = 40
 
@@ -105,8 +109,15 @@ DIGEST_SHORT_WORDS_MAX = 500
 # Largest source file uploaded to the model. Not the length of the digest text.
 # Bigger videos and PDFs are skipped until this is raised.
 DIGEST_MAX_BYTES = 48 * 1024 * 1024
+# The default Qwen provider applies a separate limit to each encoded attachment.
+DIGEST_DATA_URI_MAX_BYTES = 50 * 1024 * 1024
+DIGEST_UPLOAD_RECHECK_S = 24 * 60 * 60
+DIGEST_COMPRESSION_TIMEOUT_S = 60
+DIGEST_WEBP_MAX_PIXELS = 16_000_000
 DIGEST_MIN_BYTES = 64 * 1024
-DIGEST_TEXT_MAX_CHARS = 800_000  # document text sent to the model
+DIGEST_TEXT_MAX_CHARS = 800_000  # total extracted characters per document, never silently truncated
+DIGEST_TEXT_CHUNK_CHARS = 16_000
+DIGEST_SHORT_MAX_CHARS = 600
 # Completion budget for the whole reply (short JSON + long JSON).
 # A ceiling, not a target. The model stops when the content is fully recorded.
 # qwen3.8-omni-flash can emit up to 131072 tokens; 100k leaves room for a long document.
@@ -115,8 +126,9 @@ DIGEST_LONG_MAX_TOKENS = 100_000
 DIGEST_STICKER_MAX_TOKENS = 4_000
 DIGEST_TIMEOUT_S_DEFAULT = 180.0
 DIGEST_TIMEOUT_S_MIN = 15.0
-DIGEST_AUDIO_TIMEOUT_S = 240.0
-# Long documents can take a while to copy out in full.
+DIGEST_IMAGE_TIMEOUT_S = 240.0
+# Audio and video uploads can take several minutes on a slow connection.
+# Documents and transcripts can take as long to translate.
 DIGEST_LONG_TIMEOUT_S = 600.0
 DIGEST_SCAN_LIMIT = 80  # gallery page window, not the backfill
 DIGEST_SCAN_QUERY_CAP = 500
@@ -135,12 +147,10 @@ DIGEST_BACKFILL_PARALLEL = 4
 DIGEST_ZIP_MEMBER_LIMIT = 20
 # Uncompressed bytes read out of one zip. A zip bomb stops here.
 DIGEST_ZIP_MAX_UNCOMPRESSED_BYTES = 48 * 1024 * 1024
-# search_messages also matches this many digest rows whose long text contains the query.
-DIGEST_SEARCH_MATCH_CAP = 500
-# Chat language used for digest translation. English when the chat has no text.
+# These limits apply to on-device language hints. No message text goes into the request.
 DIGEST_CHAT_LANGUAGE_DEFAULT = "English"
-DIGEST_CHAT_LANGUAGE_SAMPLE = 40
-DIGEST_CHAT_LANGUAGE_MAX_CHARS = 4_000
+DIGEST_CHAT_LANGUAGE_MAX_CHARS = 512
+DIGEST_CHAT_LANGUAGE_SAMPLE = 5
 
 # ---------------------------------------------------------------------------
 # Search index (background)

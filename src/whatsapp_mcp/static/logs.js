@@ -8,14 +8,15 @@
     query: "",
     limit: 50,
     offset: 0,
-    live: true,
+    live: false,
     timer: null,
     expandedIds: new Set(),
-    viewModes: new Map(), // eventId -> "readable" | "json"
+    viewModes: new Map(),
     agentColors: new Map(),
     agentNames: new Map(),
     lastStats: null,
-    lastEvents: null,
+    toastTimer: null,
+    lastRevokedPayload: null,
   };
 
   const PALETTE = [
@@ -24,13 +25,52 @@
     "#a3e635", "#e879f9"
   ];
 
+  const SERVICE_LOGOS = {
+    chatgpt: {
+      color: "#10a37f",
+      svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8a3.2 3.2 0 0 1 2.8 4.7M13.4 5a3.2 3.2 0 0 1-1.3 5.3M13.4 11a3.2 3.2 0 0 1-5.4.9M8 14.2a3.2 3.2 0 0 1-2.8-4.7M2.6 11A3.2 3.2 0 0 1 3.9 5.7M2.6 5A3.2 3.2 0 0 1 8 4.1"/></svg>',
+    },
+    claude: {
+      color: "#e07b53",
+      svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M8 2v12M2 8h12M3.8 3.8l8.4 8.4M12.2 3.8l-8.4 8.4"/></svg>',
+    },
+    claude_code: {
+      color: "#e07b53",
+      svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5l3 3-3 3M8 11h5"/></svg>',
+    },
+    gemini: {
+      color: "#6ba3ff",
+      svg: '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 1c.7 3.9 3.1 6.3 7 7-3.9.7-6.3 3.1-7 7-.7-3.9-3.1-6.3-7-7 3.9-.7 6.3-3.1 7-7z"/></svg>',
+    },
+    grok: {
+      color: "#94a3b8",
+      svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M12.8 3.2L3.2 12.8"/><path d="M11.6 10.6A4.8 4.8 0 1 1 10.6 4.4"/></svg>',
+    },
+    muse: {
+      color: "#b58cff",
+      svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 12V4l5.5 5 5.5-5v8"/></svg>',
+    },
+    cursor: {
+      color: "#5eead4",
+      svg: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M3 2.5l10 5.5-4.6 1.4L7 14z"/></svg>',
+    },
+  };
+
+  function logoKey(agentName, agentId) {
+    const key = ((agentName || "") + " " + (agentId || "")).toLowerCase();
+    if (key.includes("claude") && key.includes("code")) return "claude_code";
+    if (key.includes("chatgpt") || key.includes("openai")) return "chatgpt";
+    if (key.includes("claude") || key.includes("anthropic")) return "claude";
+    if (key.includes("gemini")) return "gemini";
+    if (key.includes("grok") || key.includes("x.ai")) return "grok";
+    if (key.includes("muse")) return "muse";
+    if (key.includes("cursor")) return "cursor";
+    return "";
+  }
+
   function colorForAgent(agentId, agentName) {
-    const key = (agentName || agentId || "").toLowerCase();
-    if (key.includes("chatgpt") || key.includes("openai")) return "#10b981";
-    if (key.includes("claude")) return "#f59e0b";
-    if (key.includes("cursor")) return "#38bdf8";
-    if (key.includes("muse")) return "#a78bfa";
-    if (key.includes("gemini")) return "#60a5fa";
+    const logo = SERVICE_LOGOS[logoKey(agentName, agentId)];
+    if (logo) return logo.color;
     if (state.agentColors.has(agentId)) return state.agentColors.get(agentId);
     let h = 0;
     for (let i = 0; i < agentId.length; i++) h = ((h << 5) - h + agentId.charCodeAt(i)) | 0;
@@ -105,21 +145,12 @@
     return (name || "?").slice(0, 2).toUpperCase();
   }
 
-  function highlightJson(obj) {
-    const raw = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
-    const safe = esc(raw);
-    return safe.replace(
-      /("(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\"])*"(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?)/g,
-      (match) => {
-        let cls = "jn";
-        if (/^"/.test(match)) {
-          cls = /:$/.test(match) ? "jk" : "js";
-        } else if (/true|false|null/.test(match)) {
-          cls = "jb";
-        }
-        return '<span class="' + cls + '">' + match + "</span>";
-      }
-    );
+  function agentMarkHtml(agentName, agentId, className) {
+    const logo = SERVICE_LOGOS[logoKey(agentName, agentId)];
+    if (logo) {
+      return '<span class="' + className + ' has-logo" title="' + esc(agentName) + '">' + logo.svg + "</span>";
+    }
+    return '<span class="' + className + '">' + esc(initials(agentName)) + "</span>";
   }
 
   async function apiGet(path) {
@@ -142,17 +173,19 @@
       if (state.status) evParams.set("status", state.status);
       if (state.mediaOnly) evParams.set("media_only", "1");
       if (state.query.trim()) evParams.set("q", state.query.trim());
+      evParams.set("summaries_only", "1");
       evParams.set("limit", String(state.limit));
       evParams.set("offset", String(state.offset));
 
-      const [stats, eventsData] = await Promise.all([
+      const [stats, eventsData, revokedData] = await Promise.all([
         apiGet("/api/logs/stats" + (hParam ? "?" + hParam : "")),
         apiGet("/api/logs?" + evParams.toString()),
+        apiGet("/api/logs/media/revoked"),
       ]);
 
       state.lastStats = stats;
-      state.lastEvents = eventsData;
       renderStats(stats);
+      renderRevokedPill(revokedData || {});
       renderEvents(eventsData);
       document.getElementById("lastUpdated").textContent = "Updated " + new Date().toLocaleTimeString();
       if (stats.db_path) {
@@ -249,7 +282,7 @@
           '<div class="agent-card' + selected + '" style="--agent-color:' + c + '" data-agent-id="' + esc(a.agent_id) + '">' +
             '<div class="agent-top">' +
               '<div class="agent-id-wrap">' +
-                '<div class="avatar">' + esc(initials(a.agent_name)) + '</div>' +
+                agentMarkHtml(a.agent_name, a.agent_id, "avatar") +
                 '<div style="min-width:0">' +
                   '<div class="agent-name" title="' + esc(a.agent_name) + '">' + esc(a.agent_name) + '</div>' +
                   '<div class="agent-sub" title="' + esc(detailSub) + '">' + esc(detailSub) + '</div>' +
@@ -370,11 +403,119 @@
     });
   }
 
+  function showToast(msg, undoPayload = null) {
+    const el = document.getElementById("toast");
+    const msgEl = document.getElementById("toastMsg");
+    const undoBtn = document.getElementById("toastUndoBtn");
+    msgEl.textContent = msg;
+    state.lastRevokedPayload = undoPayload;
+    undoBtn.style.display = undoPayload ? "inline-flex" : "none";
+    el.classList.add("show");
+    clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(() => {
+      el.classList.remove("show");
+      state.lastRevokedPayload = null;
+    }, 5500);
+  }
+
+  function renderRevokedPill(data) {
+    const revokedBtn = document.getElementById("revokedPillBtn");
+    const revokedCount = Array.isArray(data.items) ? data.items.length : Number(data.revoked_count ?? 0);
+    if (revokedCount > 0) {
+      revokedBtn.style.display = "inline-flex";
+      revokedBtn.textContent = revokedCount + " revoked";
+    } else {
+      revokedBtn.style.display = "none";
+    }
+  }
+
+  async function deleteAndRevokeMedia(item) {
+    const label = item.caption || item.filename || item.chat_name || ("Message #" + item.message_id);
+    const payload = {
+      content_hash: item.content_hash || null,
+      message_id: item.message_id || null,
+      label,
+    };
+    const res = await fetch("/api/logs/media/delete", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "whatsapp-mcp-viewer",
+      },
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const undoRef = {
+        content_hash: (data.revoked_hashes && data.revoked_hashes[0]) || item.content_hash || null,
+        message_id: item.message_id || null,
+      };
+      showToast("Public link revoked everywhere & removed from log", undoRef);
+      await refreshAll();
+    }
+  }
+
+  async function unrevokeMedia(payload) {
+    const res = await fetch("/api/logs/media/unrevoke", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "whatsapp-mcp-viewer",
+      },
+      body: JSON.stringify(payload),
+    });
+    return res.ok;
+  }
+
+  async function openRevokedModal() {
+    const modal = document.getElementById("revokedModal");
+    const body = document.getElementById("revokedListBody");
+    body.innerHTML = '<div style="color:var(--text-muted);font-size:12.5px">Loading…</div>';
+    modal.classList.add("open");
+    const data = await apiGet("/api/logs/media/revoked");
+    const items = data.items || [];
+    if (!items.length) {
+      body.innerHTML = '<div class="empty" style="padding:20px"><h3>No revoked links</h3><p>No individual media links have been revoked.</p></div>';
+      return;
+    }
+    body.innerHTML = items.map((r, idx) => {
+      const subParts = [
+        r.content_hash ? ("sha256:" + r.content_hash.slice(0, 12)) : null,
+        r.message_ids && r.message_ids.length ? (r.message_ids.length + " ref" + (r.message_ids.length === 1 ? "" : "s")) : null,
+        "Revoked " + fmtLocalTime(r.revoked_at_iso),
+      ].filter(Boolean).join(" · ");
+      return (
+        '<div class="revoked-row">' +
+          '<div style="min-width:0"><div class="mg-title">' + esc(r.label || "Revoked media") + '</div><div style="font-size:11px;color:var(--text-dim)">' + esc(subParts) + '</div></div>' +
+          '<button type="button" class="btn" data-rev-idx="' + idx + '">Restore</button>' +
+        '</div>'
+      );
+    }).join("");
+    body.querySelectorAll("button[data-rev-idx]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const entry = items[Number(btn.getAttribute("data-rev-idx"))];
+        if (!entry) return;
+        btn.disabled = true;
+        if (await unrevokeMedia({ content_hash: entry.content_hash || null, message_id: entry.message_id || null })) {
+          await refreshAll();
+          await openRevokedModal();
+        }
+      });
+    });
+  }
+
+  function closeRevokedModal() {
+    document.getElementById("revokedModal").classList.remove("open");
+  }
+
   function hasReadableView(ev) {
     if (ev.status !== "ok") return true;
     const r = ev.response;
     if (!r || typeof r !== "object") return false;
     if ((ev.action === "get_media" || ev.action === "media_url_fetch") && (r.media_metadata || r.message_id)) return true;
+    if (ev.action === "list_chats" && Array.isArray(r.rows)) return true;
     if (Array.isArray(r.messages) || Array.isArray(r.chats) || Array.isArray(r.contacts)) return true;
     if (ev.action === "get_stats" || ev.action === "get_chat_info") return true;
     return false;
@@ -428,6 +569,9 @@
             '<span style="display:inline-flex;align-items:center;gap:12px">' +
               '<a href="' + dlHref + '" download>Download ↓</a>' +
               openLink +
+              (m.media_url_revoked
+                ? ""
+                : '<button type="button" class="btn btn-danger" data-revoke-mid="' + esc(m.message_id) + '" data-revoke-hash="' + esc(m.content_hash || "") + '" data-revoke-label="' + esc(m.caption || m.filename || m.chat_name || ("Message #" + m.message_id)) + '">Revoke link</button>') +
             '</span>' +
           '</div>';
       }
@@ -443,10 +587,11 @@
 
       // Also show extracted text block if present (TXT / vCard / DOCX)
       const blocks = Array.isArray(r.blocks) ? r.blocks : [];
-      if (blocks.length >= 2 && blocks[1].type === "text" && typeof blocks[1].text === "string") {
+      const extracted = blocks.find(b => b.type === "text" && typeof b.text === "string");
+      if (extracted) {
         out += '<div style="margin-top:10px;font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase">Extracted Text</div>' +
           '<pre class="json-view" style="margin-top:6px;padding:8px;background:var(--bg-elev-2);border-radius:8px;border:1px solid var(--border)">' +
-          esc(blocks[1].text.slice(0, 4000)) + "</pre>";
+          esc(extracted.text.slice(0, 4000)) + "</pre>";
       }
       return out;
     }
@@ -470,9 +615,10 @@
               '<div>' + esc(m.timestamp ? fmtLocalTime(m.timestamp) : "") + " · #" + esc(m.message_id) + "</div>" +
             "</div>" +
             '<div class="msg-text">' + esc(m.text || (m.media ? "[" + m.message_type + "]" : "(empty)")) + "</div>" +
+            (m.media?.digest ? '<div class="msg-text">' + esc(window.attachmentLabel(m.message_type, true)) + ": " + esc(JSON.stringify(m.media.digest)) + " (short digest)</div>" : "") +
           "</div>"
         );
-      }).join("") + (r.messages.length > 60 ? '<div style="font-size:11px;color:var(--text-dim);text-align:center">Showing first 60 of ' + r.messages.length + " messages (switch to Raw JSON for all)</div>" : "") + "</div>";
+      }).join("") + (r.messages.length > 60 ? '<div style="font-size:11px;color:var(--text-dim);text-align:center">Showing first 60 of ' + r.messages.length + " messages (switch to Agent text or Source JSON for all)</div>" : "") + "</div>";
     }
 
     // get_recent_activity (chats with nested messages)
@@ -491,20 +637,9 @@
       }).join("") + "</div>";
     }
 
-    // list_chats
-    if (Array.isArray(r.chats)) {
-      if (!r.chats.length) return '<div style="color:var(--text-muted);font-size:12.5px">No chats returned.</div>';
-      return '<div class="msg-feed">' + r.chats.slice(0, 40).map((c) =>
-        '<div class="msg-card">' +
-          '<div class="msg-meta">' +
-            '<div><span class="msg-sender">' + esc(c.name) + '</span> <span class="pill">' + esc(c.chat_type) + "</span>" +
-            (c.unread_count > 0 ? ' <span class="pill" style="color:var(--accent);border-color:var(--accent-border)">' + c.unread_count + " unread</span>" : "") +
-            "</div>" +
-            '<div>#' + esc(c.chat_id) + " · " + fmtNum(c.message_count) + " msgs</div>" +
-          "</div>" +
-          '<div class="msg-text" style="color:var(--text-muted);font-size:12px">' + esc(c.last_message_preview || "") + "</div>" +
-        "</div>"
-      ).join("") + "</div>";
+    // Older audit records stored objects under chats instead of a table.
+    if ((ev.action === "list_chats" && Array.isArray(r.rows)) || Array.isArray(r.chats)) {
+      return '<div data-chat-list></div>';
     }
 
     // search_contacts
@@ -545,19 +680,12 @@
       const col = colorForAgent(ev.agent_id, ev.agent_name);
       const actCls = actionClass(ev.action, ev.kind);
       const isErr = ev.status !== "ok";
-      const readableAvailable = hasReadableView(ev);
-      const mode = state.viewModes.get(ev.id) || (readableAvailable ? "readable" : "json");
-
       const reqArgs = ev.request && typeof ev.request === "object" ? Object.entries(ev.request) : [];
       const reqTable = reqArgs.length
         ? '<div class="kv-list">' + reqArgs.map(([k, v]) =>
             '<div class="kv-k">' + esc(k) + '</div><div class="kv-v">' + esc(typeof v === "object" ? JSON.stringify(v) : v) + "</div>"
           ).join("") + "</div>"
         : '<div style="color:var(--text-dim);font-size:12px">No arguments (defaults used)</div>';
-
-      const respBody = mode === "readable" && readableAvailable
-        ? renderReadableResponse(ev)
-        : '<pre class="json-view">' + highlightJson(ev.response) + "</pre>";
 
       const m = ev.agent_meta || {};
       const metaBits = [
@@ -581,8 +709,9 @@
               '<div class="time-rel">' + esc(fmtRel(ev.timestamp_iso)) + "</div>" +
               '<div class="time-abs">' + esc(fmtLocalTime(ev.timestamp_iso)) + "</div>" +
             "</div>" +
-            '<div class="col-agent"><span class="agent-pill" title="' + esc(ev.agent_name + " (" + sourceLabel(ev.agent_source) + ")") + '">' +
-              '<span class="agent-dot" style="background:' + col + '"></span>' + esc(ev.agent_name) +
+            '<div class="col-agent"><span class="agent-pill" title="' + esc(ev.agent_name + " (" + sourceLabel(ev.agent_source) + ")") + '" style="color:' + col + '">' +
+              agentMarkHtml(ev.agent_name, ev.agent_id, "agent-logo") +
+              '<span class="agent-pill-name">' + esc(ev.agent_name) + "</span>" +
             "</span></div>" +
             '<div class="col-action"><span class="action-badge ' + actCls + '" title="' + esc(ev.action) + '">' + esc(ev.action) + "</span></div>" +
             '<div class="col-asked" title="' + esc(ev.request_summary) + '">' + esc(ev.request_summary) + "</div>" +
@@ -598,16 +727,9 @@
                 "</div>" +
                 '<div class="panel-body">' + reqTable + "</div>" +
               "</div>" +
-              '<div class="panel">' +
-                '<div class="panel-head">' +
-                  '<span>Got Back (Response)</span>' +
-                  '<div class="panel-tools">' +
-                    (readableAvailable ? '<button class="tab-btn' + (mode === "readable" ? " active" : "") + '" data-mode="readable" data-id="' + ev.id + '">Readable</button>' : "") +
-                    '<button class="tab-btn' + (mode === "json" ? " active" : "") + '" data-mode="json" data-id="' + ev.id + '">Raw JSON</button>' +
-                    '<button class="copy-btn" data-copy="resp" data-id="' + ev.id + '">Copy</button>' +
-                  "</div>" +
-                "</div>" +
-                '<div class="panel-body">' + respBody + "</div>" +
+              '<div class="panel wire-log">' +
+                '<div class="panel-head">Response</div>' +
+                '<div data-response></div><div class="panel-body" data-readable hidden></div>' +
               "</div>" +
             "</div>" +
             '<div class="meta-strip">' + metaBits + "</div>" +
@@ -620,6 +742,46 @@
 
     listEl.querySelectorAll(".ev-item").forEach((item) => {
       const id = Number(item.getAttribute("data-ev-id"));
+      const slot = item.querySelector("[data-response]");
+      const body = item.querySelector("[data-readable]");
+      async function showResponse() {
+        if (slot.dataset.loaded) return;
+        slot.dataset.loaded = "1";
+        slot.textContent = "Loading response…";
+        try {
+          const { events } = await apiGet("/api/logs?event_id=" + id + "&limit=1");
+          if (!item.isConnected) return;
+          const ev = events.find(e => e.id === id);
+          if (!ev) throw new Error("This entry is no longer available.");
+          const readable = hasReadableView(ev) ? body : null;
+          if (readable) {
+            readable.innerHTML = renderReadableResponse(ev);
+            const list = readable.querySelector("[data-chat-list]");
+            if (list) list.appendChild(window.renderChatList(ev.response));
+            readable.querySelectorAll("button[data-revoke-mid]").forEach(btn => {
+              btn.addEventListener("click", async () => {
+                btn.disabled = true;
+                await deleteAndRevokeMedia({
+                  message_id: Number(btn.dataset.revokeMid) || null,
+                  content_hash: btn.dataset.revokeHash || null,
+                  caption: btn.dataset.revokeLabel || null,
+                });
+              });
+            });
+          }
+          const label = ev.agent_source === "viewer" ? "Browse preview" : "Server response";
+          window.mountResponse(slot, {
+            readable, texts: ev.agent_texts, source: ev.response,
+            note: ev.agent_texts?.length ? label : ev.kind === "tool" ? "Exact text unavailable" : "",
+            initial: state.viewModes.get(id),
+            onChange: mode => state.viewModes.set(id, mode)
+          });
+        } catch (err) {
+          delete slot.dataset.loaded;
+          slot.textContent = "Could not load response. " + err.message;
+        }
+      }
+      if (state.expandedIds.has(id)) showResponse();
       item.querySelector(".ev-row").addEventListener("click", () => {
         if (state.expandedIds.has(id)) {
           state.expandedIds.delete(id);
@@ -627,17 +789,8 @@
         } else {
           state.expandedIds.add(id);
           item.classList.add("open");
+          showResponse();
         }
-      });
-    });
-
-    listEl.querySelectorAll(".tab-btn[data-mode]").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const id = Number(btn.getAttribute("data-id"));
-        const mode = btn.getAttribute("data-mode");
-        state.viewModes.set(id, mode);
-        renderEvents(state.lastEvents);
       });
     });
 
@@ -645,10 +798,9 @@
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
         const id = Number(btn.getAttribute("data-id"));
-        const which = btn.getAttribute("data-copy");
         const ev = evById.get(id);
         if (!ev) return;
-        const payload = which === "req" ? ev.request : ev.response;
+        const payload = ev.request;
         try {
           await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
           const old = btn.textContent;
@@ -720,6 +872,21 @@
     refreshAll();
   });
 
+  document.getElementById("revokedPillBtn").addEventListener("click", openRevokedModal);
+  document.getElementById("closeRevokedBtn").addEventListener("click", closeRevokedModal);
+  document.getElementById("revokedModal").addEventListener("click", (e) => {
+    if (e.target.id === "revokedModal") closeRevokedModal();
+  });
+
+  document.getElementById("toastUndoBtn").addEventListener("click", async () => {
+    const ref = state.lastRevokedPayload;
+    if (!ref) return;
+    if (await unrevokeMedia(ref)) {
+      showToast("Media link restored");
+      await refreshAll();
+    }
+  });
+
   let searchDebounce = null;
   const searchInput = document.getElementById("searchInput");
   const searchClear = document.getElementById("searchClear");
@@ -740,6 +907,12 @@
     refreshAll();
   });
   document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (document.getElementById("revokedModal").classList.contains("open")) {
+        closeRevokedModal();
+        return;
+      }
+    }
     if (e.key === "/" && document.activeElement !== searchInput && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) {
       e.preventDefault();
       searchInput.focus();
@@ -762,6 +935,7 @@
     if (state.timer) clearInterval(state.timer);
     state.timer = state.live ? setInterval(refreshAll, 5000) : null;
     liveBtn.classList.toggle("on", state.live);
+    liveBtn.setAttribute("aria-pressed", String(state.live));
   }
   liveBtn.addEventListener("click", () => {
     state.live = !state.live;
@@ -786,20 +960,6 @@
       state.expandedIds.clear();
       refreshAll();
     }
-  });
-
-  // Light / Dark theme toggle
-  const themeBtn = document.getElementById("themeBtn");
-  function applyTheme(t) {
-    document.documentElement.setAttribute("data-theme", t);
-    themeBtn.textContent = t === "dark" ? "Light" : "Dark";
-    try { localStorage.setItem("wa_mcp_theme", t); } catch (_e) {}
-  }
-  const savedTheme = (() => { try { return localStorage.getItem("wa_mcp_theme"); } catch (_e) { return null; } })();
-  applyTheme(savedTheme === "light" ? "light" : "dark");
-  themeBtn.addEventListener("click", () => {
-    const cur = document.documentElement.getAttribute("data-theme");
-    applyTheme(cur === "dark" ? "light" : "dark");
   });
 
   syncLiveTimer();

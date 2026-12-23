@@ -1,0 +1,28 @@
+.wire-tabs, .wire-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.wire-tabs { padding: 10px 12px; }
+.wire-tabs .wire-tab, .wire-heading .wire-copy {
+  background: transparent; color: var(--muted); border: 1px solid var(--line);
+  padding: 5px 9px; font: 600 12px/1.3 var(--font); cursor: pointer; border-radius: 7px;
+}
+.wire-tabs .wire-tab[aria-pressed="true"] {
+  color: var(--accent); background: var(--accent-dim); border-color: var(--accent-line);
+}
+.wire-tab:hover, .wire-copy:hover { color: var(--text); border-color: var(--hover-line); }
+.wire-note { color: var(--muted); margin-left: 4px; font: 12px/1.5 var(--font); }
+.wire-panes, .wire-blocks { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; align-items: start; }
+.wire-panes { padding: 0 12px 12px; }
+.wire-panes[hidden], .feed[hidden], .panel-body[hidden] { display: none; }
+.wire-panes.compare { grid-template-columns: repeat(auto-fit,minmax(min(100%,295px),1fr)); }
+.wire-heading { padding: 7px 10px; justify-content: space-between; font-size: 12px; }
+.wire-panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; min-width: 0; overflow: hidden; }
+.wire-value {
+  margin: 0; padding: 12px; max-height: 62vh; overflow: auto; color: var(--code-text);
+  background: var(--code-bg); white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.6 var(--mono);
+}
+#responseTabs { flex-basis: 100%; }
+#responseTabs .wire-tabs { padding: 0; }
+#responseTabs:empty, #responseView:empty { display: none; }
+#responseView .wire-panes { padding: 14px 16px; }
+#responseView .wire-value { max-height: calc(100vh - 280px); min-height: 130px; }
+.wire-log .wire-value { max-height: 410px; }
+.wire-log .panel-body { padding-top: 0; }

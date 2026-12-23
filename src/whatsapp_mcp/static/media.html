@@ -9,18 +9,13 @@
   <link rel="stylesheet" href="/static/media.css" />
 </head>
 <body>
-  <header>
-    <div>
+  <header class="viewer-header">
+    <div class="brand-icon" aria-hidden="true">W</div>
+    <div class="viewer-title">
       <h1>WhatsApp MCP · Media</h1>
-      <div class="sub">Downloaded photos, audio, video, and documents, with their digests</div>
+      <div class="brand-sub">Downloaded photos, audio, video, and documents, with their digests</div>
     </div>
-    <nav>
-      <a class="pill" href="/">Home</a>
-      <a class="pill" href="/browse">Browse</a>
-      <a class="pill" href="/logs">Activity log</a>
-      <a class="pill" href="/errors">Errors</a>
-      <!--LOGOUT-->
-    </nav>
+    <!--NAVIGATION-->
   </header>
   <main class="media-page">
     <div class="media-tabs" id="mediaTabs" role="tablist">
@@ -34,8 +29,12 @@
     </div>
     <div class="media-bar">
       <div class="sec" id="mediaCount">Loading…</div>
+      <a id="jumpDigest" hidden>Jump to first digest ↓</a>
+      <button class="ghost" id="prevPage" type="button" disabled>Previous</button>
+      <button class="ghost" id="nextPage" type="button" disabled>Next</button>
       <button class="ghost" id="refreshBtn" type="button">Refresh</button>
     </div>
+    <p id="digestStatus" class="eval-meta" role="status"></p>
     <section class="eval-head" id="evalHead" hidden></section>
     <div class="media-grid" id="mediaGrid"></div>
   </main>

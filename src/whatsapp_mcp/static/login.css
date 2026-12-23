@@ -15,5 +15,5 @@ button {
 button:hover { filter: brightness(1.1); }
 .error {
   background: rgba(240, 113, 120, 0.1); border: 1px solid rgba(240, 113, 120, 0.35);
-  color: #ffb4b8; padding: 10px 12px; border-radius: 10px; font-size: 13px; margin-bottom: 14px;
+  color: var(--danger); padding: 10px 12px; border-radius: 10px; font-size: 13px; margin-bottom: 14px;
 }

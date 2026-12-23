@@ -19,7 +19,7 @@
 }
 .err-detail {
   margin: 10px 0 0; white-space: pre-wrap; font-family: var(--mono); font-size: 12px; line-height: 1.45;
-  background: #070b14; border-radius: 8px; padding: 10px 12px; max-height: 240px; overflow: auto;
+  background: var(--code-bg); border-radius: 8px; padding: 10px 12px; max-height: 240px; overflow: auto;
 }
 .err-dupes { margin: 8px 0 0; padding-left: 18px; color: var(--muted); font-size: 12px; }
 .err-empty {

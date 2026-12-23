@@ -1,9 +1,8 @@
-"""Localhost dashboard for HTTP mode (`/`) — status, library overview, AI activity, and cloud-agent setup."""
+"""Localhost dashboard for HTTP mode (`/`) — status, library overview and cloud-agent setup."""
 
 from __future__ import annotations
 
 import html
-import sqlite3
 import threading
 import time
 from dataclasses import dataclass
@@ -13,15 +12,15 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
-from whatsapp_mcp.audit_ui import LOGOUT_FORM, VIEWER_HTML_HEADERS, ViewerAuthGuard
+from whatsapp_mcp.audit_ui import VIEWER_API_HEADERS, VIEWER_HTML_HEADERS, ViewerAuthGuard
 from whatsapp_mcp.backup import _list_backups, default_backup_dir
+from whatsapp_mcp.db import probe_chat_storage
 from whatsapp_mcp.instructions import load_agent_instructions
 from whatsapp_mcp.ui_assets import load_page
 
 if TYPE_CHECKING:
-    from whatsapp_mcp.audit import AuditLogger
     from whatsapp_mcp.db import WhatsAppRepository
     from whatsapp_mcp.oauth import LocalOAuthProvider
 
@@ -112,37 +111,23 @@ def _fmt_month_year(iso_or_epoch: str | float | None) -> str:
     return dt.astimezone().strftime("%b %Y")
 
 
-def _probe_chat_db(chat_db: Path) -> tuple[str, str, str, str, int | None]:
-    """Return (level, badge, summary, detail, chat_count)."""
-    if not chat_db.exists():
-        return (
-            "error",
-            "Missing",
-            "Database not found",
+def _probe_chat_db(chat_db: Path) -> ComponentStatus:
+    result = probe_chat_storage(chat_db)
+    if result == "ok":
+        return ComponentStatus("WhatsApp", "ok", "Connected", "Connected", "Read-only.")
+    if result == "missing":
+        return ComponentStatus(
+            "WhatsApp", "error", "Missing", "Database not found",
             "Open WhatsApp Desktop, sign in, and refresh.",
-            None,
         )
-    try:
-        conn = sqlite3.connect(f"file:{chat_db}?mode=ro", uri=True, timeout=2.0)
-        try:
-            conn.execute("PRAGMA query_only = ON")
-            count = int(conn.execute("SELECT COUNT(*) FROM ZWACHATSESSION").fetchone()[0])
-        finally:
-            conn.close()
-    except (sqlite3.Error, OSError) as exc:
-        return (
-            "error",
-            "Permission needed",
-            "Cannot read the WhatsApp database",
-            "Grant Full Disk Access to whatsapp-mcp-python, then restart.",
-            None,
+    if result == "denied":
+        return ComponentStatus(
+            "WhatsApp", "error", "Permission needed", "Cannot open the WhatsApp database",
+            "For persistent access, run ./install.sh --permissions on this Mac.",
         )
-    return (
-        "ok",
-        "Connected",
-        "Connected",
-        "Read-only.",
-        count,
+    return ComponentStatus(
+        "WhatsApp", "error", "Database error", "Cannot read the WhatsApp database",
+        "Check database availability and format, then refresh.",
     )
 
 
@@ -169,7 +154,6 @@ def _probe_backups() -> ComponentStatus:
         age = "recently"
         size = ""
     count = len(backups)
-    plural = "snapshot" if count == 1 else "snapshots"
     size_part = f" · {size}" if size else ""
     return ComponentStatus(
         name="Backups",
@@ -184,6 +168,7 @@ def _probe_db_and_stats(
     repo: WhatsAppRepository,
     *,
     timeout: float = DB_PROBE_TIMEOUT_SECONDS,
+    include_stats: bool = True,
 ) -> tuple[ComponentStatus, list[dict[str, str]]]:
     """Probe ChatStorage.sqlite + stats with a bounded timeout.
 
@@ -203,8 +188,8 @@ def _probe_db_and_stats(
                     name="WhatsApp",
                     level="warn",
                     badge="Waiting on macOS",
-                    summary="Waiting on a macOS permission dialog",
-                    detail="Allow access, or grant Full Disk Access to whatsapp-mcp-python.",
+                    summary="A database check is already running",
+                    detail="Waiting for WhatsApp. Check for a macOS permission dialog.",
                 ),
                 [],
             )
@@ -215,16 +200,9 @@ def _probe_db_and_stats(
 
     def _run() -> None:
         try:
-            level, badge, summary, detail, _chat_count = _probe_chat_db(chat_db)
-            comp = ComponentStatus(
-                name="WhatsApp",
-                level=level,
-                badge=badge,
-                summary=summary,
-                detail=detail,
-            )
+            comp = _probe_chat_db(chat_db)
             cards: list[dict[str, str]] = []
-            if level == "ok":
+            if comp.level == "ok" and include_stats:
                 try:
                     st = repo.get_stats(top_chats=0)
                     by_type = st.get("chats_by_type") or {}
@@ -273,8 +251,8 @@ def _probe_db_and_stats(
             name="WhatsApp",
             level="warn",
             badge="Waiting on macOS",
-            summary="Waiting on a macOS permission dialog",
-            detail="Allow access, or grant Full Disk Access to whatsapp-mcp-python.",
+            summary="Database check timed out",
+            detail="Check for a macOS permission dialog. For persistent access, run ./install.sh --permissions.",
         ),
         [],
     )
@@ -283,15 +261,12 @@ def _probe_db_and_stats(
 def gather_dashboard(
     *,
     repo: WhatsAppRepository | None = None,
-    audit_logger: AuditLogger | None = None,
     oauth_provider: LocalOAuthProvider | None = None,
     mcp_url: str | None = None,
 ) -> dict[str, Any]:
     """Collect localhost dashboard fields. Never raises — degraded fields stay graceful."""
     components: list[ComponentStatus] = []
     stats_cards: list[dict[str, str]] = []
-    recent_agents: list[dict[str, Any]] = []
-    activity_summary = {"total_calls": 0, "error_calls": 0, "active_agents": 0, "last_when": "—", "enabled": False}
 
     # 1. WhatsApp database (health check, bounded so TCC popups never hang the page)
     if repo is None:
@@ -398,38 +373,6 @@ def gather_dashboard(
     # 4. Weekly backups
     components.append(_probe_backups())
 
-    # 5. AI activity (last 24h)
-    if audit_logger is not None:
-        activity_summary["enabled"] = True
-        try:
-            astats = audit_logger.get_stats(hours=24)
-            ov = astats.get("overview") or {}
-            total = int(ov.get("total_calls") or 0)
-            errors = int(ov.get("error_calls") or 0)
-            active_agents = int(ov.get("active_agents") or 0)
-            last_raw = ov.get("last_event") or ov.get("last_ts")
-            last_dt = _parse_dt(last_raw)
-            activity_summary.update(
-                {
-                    "total_calls": total,
-                    "error_calls": errors,
-                    "active_agents": active_agents,
-                    "last_when": _rel_age_from_epoch(last_dt.timestamp()) if last_dt else "—",
-                }
-            )
-            for a in (astats.get("agents") or [])[:5]:
-                a_dt = _parse_dt(a.get("last_seen") or a.get("last_ts"))
-                recent_agents.append(
-                    {
-                        "name": a.get("agent_name") or a.get("agent_id") or "Unknown client",
-                        "calls": int(a.get("calls") or 0),
-                        "errors": int(a.get("error_calls") or 0),
-                        "when": _rel_age_from_epoch(a_dt.timestamp()) if a_dt else "—",
-                    }
-                )
-        except Exception:
-            pass
-
     # Overall health rollup
     levels = [c.level for c in components]
     if "error" in levels:
@@ -459,8 +402,6 @@ def gather_dashboard(
         "overall": overall,
         "components": components,
         "stats_cards": stats_cards,
-        "activity_summary": activity_summary,
-        "recent_agents": recent_agents,
     }
 
 
@@ -532,46 +473,6 @@ def _render_hero(
         f"</div>"
         f"{body}"
         f"</section>"
-    )
-
-
-def _render_activity(summary: dict[str, Any], agents: list[dict[str, Any]]) -> str:
-    if not summary.get("enabled"):
-        body = '<p class="empty">Activity logging is turned off.</p>'
-    elif summary["total_calls"] == 0:
-        body = (
-            '<p class="empty">No AI apps have read messages in the last 24 hours. '
-            "Once you connect ChatGPT, Claude, Muse, or Cursor, their activity appears here.</p>"
-        )
-    else:
-        total = summary["total_calls"]
-        errs = summary["error_calls"]
-        err_part = f" · {errs} error(s)" if errs else " · no errors"
-        rows = []
-        for a in agents:
-            call_word = "call" if a["calls"] == 1 else "calls"
-            err_badge = f' <span class="mini-err">{a["errors"]} err</span>' if a["errors"] else ""
-            rows.append(
-                f'<div class="agent-row">'
-                f'<span class="agent-name">{html.escape(str(a["name"]))}</span>'
-                f'<span class="agent-meta">{a["calls"]:,} {call_word}{err_badge} · {html.escape(str(a["when"]))}</span>'
-                f"</div>"
-            )
-        body = (
-            f'<div class="act-summary">'
-            f'<strong>{total:,}</strong> requests in the last 24 hours{err_part} · latest {html.escape(str(summary["last_when"]))}'
-            f"</div>"
-            f'<div class="agent-list">{"".join(rows)}</div>'
-        )
-
-    return (
-        '<div class="card">'
-        '<div class="card-head">'
-        "<h3>Recent AI activity</h3>"
-        '<a class="card-link" href="/logs">Open Activity log →</a>'
-        "</div>"
-        f"{body}"
-        "</div>"
     )
 
 
@@ -767,6 +668,7 @@ def _render_client_tools(mcp: Any | None) -> str:
     import json
 
     from mcp_types import Tool as MCPTool
+    from whatsapp_mcp.tool_schema import public_schema
 
     manager = getattr(mcp, "_tool_manager", None) if mcp is not None else None
     tools = manager.list_tools() if manager is not None else []
@@ -776,7 +678,7 @@ def _render_client_tools(mcp: Any | None) -> str:
             name=info.name,
             title=info.title,
             description=info.description,
-            input_schema=info.parameters,
+            input_schema=public_schema(info.parameters),
             output_schema=info.output_schema,
             annotations=info.annotations,
             icons=info.icons,
@@ -802,7 +704,7 @@ def _render_client_tools(mcp: Any | None) -> str:
         '<div class="card-head">'
         "<h3>Tool descriptions</h3>"
         '<span class="card-sub">What connected AI apps receive from <code>tools/list</code> '
-        "(docstring as <code>description</code>, parameters as <code>inputSchema</code>)</span>"
+        "(formatted for readability)</span>"
         "</div>"
         f"{body}"
         "</section>"
@@ -811,6 +713,7 @@ def _render_client_tools(mcp: Any | None) -> str:
 
 def render_home_html(
     *,
+    request: Request | None = None,
     mcp_name: str = DEFAULT_MCP_NAME,
     mcp_url: str | None = None,
     oauth_passphrase: str | None = None,
@@ -823,8 +726,6 @@ def render_home_html(
     overall = dash["overall"]
     components: list[ComponentStatus] = list(dash.get("components") or [])
     stats_cards: list[dict[str, str]] = list(dash.get("stats_cards") or [])
-    activity_summary: dict[str, Any] = dash.get("activity_summary") or {}
-    recent_agents: list[dict[str, Any]] = list(dash.get("recent_agents") or [])
 
     top_pill = (
         f'<span class="top-status level-{html.escape(overall["level"])}">'
@@ -833,25 +734,21 @@ def render_home_html(
         f"</span>"
     )
     hero = _render_hero(overall, components, stats_cards)
-    stats = ""
-    act_html = _render_activity(activity_summary, recent_agents)
     setup_html = _render_setup(mcp_name=mcp_name, mcp_url=mcp_url, oauth_passphrase=oauth_passphrase)
     how_html = _render_how_it_works()
     instructions_html = _render_tool_instructions()
     tool_descriptions_html = _render_client_tools(mcp)
-    logout = LOGOUT_FORM if show_logout else ""
 
     return load_page(
         "home.html",
         top_status=top_pill,
         hero=hero,
-        stats=stats,
-        activity=act_html,
         setup=setup_html,
         how=how_html,
         instructions=instructions_html,
         tool_descriptions=tool_descriptions_html,
-        logout=logout,
+        request=request,
+        show_logout=show_logout,
     )
 
 
@@ -884,11 +781,9 @@ def register_home_route(
             base = str(mcp._public_url).rstrip("/")
             mcp_url = f"{base}{norm_path}"
 
-        audit = getattr(mcp, "audit_logger", None)
         dashboard = await anyio.to_thread.run_sync(
             lambda: gather_dashboard(
                 repo=repo,
-                audit_logger=audit,
                 oauth_provider=oauth_provider,
                 mcp_url=mcp_url,
             )
@@ -896,6 +791,7 @@ def register_home_route(
 
         return HTMLResponse(
             render_home_html(
+                request=request,
                 mcp_name=DEFAULT_MCP_NAME,
                 mcp_url=mcp_url,
                 oauth_passphrase=passphrase,
@@ -906,9 +802,24 @@ def register_home_route(
             headers=VIEWER_HTML_HEADERS,
         )
 
+    async def ready(request: Request) -> Response:
+        """Check the live process, without exposing DB details through the public health URL."""
+        if not guard.is_authorized(request)[0] or repo is None:
+            return _unauthorized()
+        component, _ = await anyio.to_thread.run_sync(
+            lambda: _probe_db_and_stats(repo, include_stats=False)
+        )
+        ok = component.level == "ok"
+        return JSONResponse(
+            {"status": "ok" if ok else "unavailable"},
+            status_code=200 if ok else 503,
+            headers=VIEWER_API_HEADERS,
+        )
+
     mcp.custom_route("/", methods=["GET"])(home_page)
+    mcp.custom_route("/api/ready", methods=["GET"])(ready)
 
 
 # Kept for the standalone localhost-only viewer app.
-async def home_page(_request: Request) -> Response:
-    return HTMLResponse(render_home_html(), headers=VIEWER_HTML_HEADERS)
+async def home_page(request: Request) -> Response:
+    return HTMLResponse(render_home_html(request=request), headers=VIEWER_HTML_HEADERS)

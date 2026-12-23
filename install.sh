@@ -37,6 +37,8 @@ Automated macOS installer & service manager for whatsapp-mcp.
 
 Options:
   --status         Show LaunchAgent status, health checks, and live URLs
+  --permissions    Show the dedicated interpreter in Finder and open Full Disk Access
+  --check-access   Verify a fresh background process can read WhatsApp (no restart)
   --restart        Restart the background LaunchAgent service
   --uninstall      Stop and remove the LaunchAgent (preserves local/ config & logs)
   --reconfigure    Re-prompt for local/.env settings even if already configured
@@ -54,6 +56,8 @@ ASSUME_YES=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --status)      ACTION="status"; shift ;;
+    --permissions) ACTION="permissions"; shift ;;
+    --check-access) ACTION="check-access"; shift ;;
     --restart)     ACTION="restart"; shift ;;
     --uninstall)   ACTION="uninstall"; shift ;;
     --reconfigure) RECONFIGURE=1; shift ;;
@@ -76,6 +80,45 @@ load_env() {
     source "$ENV_FILE"
     set +a
   fi
+}
+
+show_permissions() {
+  local executable="$1"
+  info "For unattended access, add this exact file in Privacy & Security → Full Disk Access"
+  echo "      $executable"
+  echo "    Click + and press Cmd+Shift+G to enter the path, or drag the selected file from Finder."
+  echo "    This permission covers all protected files for any code using this interpreter."
+  echo "    The normal Allow alert expires when the service exits."
+  echo "    After approval, run ./install.sh --check-access without accepting another temporary prompt."
+}
+
+open_permissions() {
+  open -R "$1"
+  open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+}
+
+if [[ "$ACTION" == "permissions" || "$ACTION" == "check-access" ]]; then
+  load_env
+  FDA_PY="$("$ROOT_DIR/scripts/ensure-fda-python.sh" --check)"
+  if [[ "$ACTION" == "check-access" ]]; then
+    info "Testing $FDA_PY in a fresh launchd process"
+    exec "$ROOT_DIR/.venv/bin/python" -I "$ROOT_DIR/scripts/check-whatsapp-access.py"
+  fi
+  show_permissions "$FDA_PY"
+  open_permissions "$FDA_PY"
+  exit 0
+fi
+
+check_running_access() {
+  local port="$1" code
+  code="$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/api/ready" || true)"
+  case "$code" in
+    200) ok "Running service can read WhatsApp. Test a new launch with ./install.sh --check-access." ;;
+    404) warn "Running server has no access check. Use ./install.sh --check-access."
+         return 1 ;;
+    *) warn "Could not verify live WhatsApp access. Check the dashboard and ./install.sh --permissions."
+       return 1 ;;
+  esac
 }
 
 get_live_ngrok_url() {
@@ -137,7 +180,8 @@ show_status() {
   fi
 
   if curl -sf --max-time 3 "http://127.0.0.1:${port}/health" >/dev/null 2>&1; then
-    ok "Local health:  http://127.0.0.1:${port}/health (OK)"
+    ok "Local HTTP:    http://127.0.0.1:$port/health (responding)"
+    check_running_access "$port" || true
     ok "Dashboard:     http://127.0.0.1:${port}/ (localhost only)"
     ok "Activity Log:  http://127.0.0.1:${port}/logs (localhost only)"
   else
@@ -220,6 +264,8 @@ if [[ "$ACTION" == "restart" ]]; then
     err "LaunchAgent is not installed yet. Run ./install.sh first."
     exit 1
   fi
+  load_env
+  "$ROOT_DIR/scripts/ensure-fda-python.sh" --check >/dev/null
   info "Restarting ${LABEL}..."
   launchctl kickstart -k "gui/${UID_NUM}/${LABEL}" 2>/dev/null || {
     launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
@@ -274,73 +320,21 @@ if command -v ngrok >/dev/null 2>&1; then
   ok "ngrok found (optional): $(command -v ngrok)"
 fi
 
-# 2. Sync Python virtualenv
-info "Step 2/5: Installing Python dependencies (uv sync)"
-# macOS Full Disk Access is granted to a specific binary path. Homebrew Cellar paths and
-# versioned uv CPython paths both change on upgrade and silently drop the grant.
-# We copy a standalone CPython into a fixed location and name it whatsapp-mcp-python so:
-#   - the path never changes across upgrades
-#   - the permission dialog says "whatsapp-mcp-python" instead of "python3.11"
-export UV_PYTHON_PREFERENCE=only-managed
-FDA_PY="$(bash "$ROOT_DIR/scripts/ensure-fda-python.sh")"
-PYTHON_REAL="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$FDA_PY")"
-ok "Pinned FDA runtime: $FDA_PY"
-ok "Virtual environment ready (.venv → $PYTHON_REAL)"
+# 2. Keep the interpreter macOS recognizes, even when uv updates its own Python.
+info "Step 2/5: Installing Python dependencies"
+FDA_PY="$("$ROOT_DIR/scripts/ensure-fda-python.sh")"
+ok "Virtual environment ready (.venv → $FDA_PY)"
 
-# 3. Check WhatsApp Desktop SQLite & Full Disk Access
-info "Step 3/5: Verifying macOS WhatsApp database & Full Disk Access"
-DB_CHECK_OUT="$(.venv/bin/python - <<'PY' 2>&1 || true
-import sqlite3
-from pathlib import Path
-from whatsapp_mcp.db import resolve_db_dir
-
-db_dir = resolve_db_dir()
-chat_db = db_dir / "ChatStorage.sqlite"
-if not chat_db.exists():
-    print(f"MISSING:{chat_db}")
-else:
-    try:
-        conn = sqlite3.connect(f"file:{chat_db}?mode=ro", uri=True, timeout=3.0)
-        count = conn.execute("SELECT COUNT(*) FROM ZWACHATSESSION").fetchone()[0]
-        conn.close()
-        print(f"OK:{chat_db}:{count}")
-    except Exception as exc:
-        print(f"DENIED:{chat_db}:{exc}")
-PY
-)"
-
-case "$DB_CHECK_OUT" in
-  OK:*)
-    IFS=':' read -r _ db_path chat_count <<< "$DB_CHECK_OUT"
-    ok "WhatsApp DB readable (${chat_count} chats found)"
-    echo "    If macOS still prompts for access, grant Full Disk Access once to:"
-    echo "      ${FDA_PY}"
-    echo "    (System Settings → Privacy & Security → Full Disk Access → + → Cmd+Shift+G)"
-    ;;
-  MISSING:*)
-    db_path="${DB_CHECK_OUT#MISSING:}"
-    warn "WhatsApp database not found at: $db_path"
-    echo "    Make sure WhatsApp Desktop for macOS is installed, signed in, and synced."
-    ;;
-  DENIED:*)
-    warn "Full Disk Access is required to read WhatsApp's container."
-    echo "    Open System Settings → Privacy & Security → Full Disk Access, click +,"
-    echo "    press Cmd+Shift+G and paste this path (do this once; it survives upgrades):"
-    echo "      ${FDA_PY}"
-    echo "    Toggle it ON, then restart the service: ./install.sh --restart"
-    if [[ "$ASSUME_YES" -eq 0 ]]; then
-      read -r -p "    Open Full Disk Access settings now? [Y/n]: " OPEN_FDA
-      if [[ -z "${OPEN_FDA:-}" || "$OPEN_FDA" =~ ^[Yy]$ ]]; then
-        open "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles" || true
-        # Pre-fill Finder Go-to sheet with the binary's parent folder when possible.
-        open -R "$FDA_PY" 2>/dev/null || true
-      fi
-    fi
-    ;;
-  *)
-    warn "Could not verify WhatsApp database: $DB_CHECK_OUT"
-    ;;
-esac
+# 3. A read through Terminal can succeed even when the LaunchAgent has no access.
+info "Step 3/5: Preparing unattended access to WhatsApp Desktop"
+show_permissions "$FDA_PY"
+if [[ "$ASSUME_YES" -eq 0 && -t 0 ]]; then
+  read -r -p "    Open the settings and reveal this executable now? [y/N]: " OPEN_FDA
+  if [[ "$OPEN_FDA" =~ ^[Yy]$ ]]; then
+    open_permissions "$FDA_PY"
+    read -r -p "    Press Return when ready to continue setup. " _
+  fi
+fi
 
 # 4. Configure local/.env
 info "Step 4/5: Configuring local/.env"
@@ -566,7 +560,10 @@ EOF
 
   LIVE_PUBLIC_URL="$(resolve_public_url)"
   if [[ "$LOCAL_OK" -eq 1 ]]; then
-    ok "Local server healthy on http://127.0.0.1:${PORT}/health"
+    ok "Local HTTP server responding on http://127.0.0.1:$PORT/health"
+    if ! check_running_access "$PORT"; then
+      LOCAL_OK=0
+    fi
   else
     warn "Server did not respond on 127.0.0.1:${PORT} within 15s. Check: tail -n 30 $LOCAL_DIR/launchd.log"
   fi
@@ -593,11 +590,7 @@ EOF
   # Use the venv binary (not `uv run`) so macOS Full Disk Access sticks to a stable path.
   mkdir -p "$LOCAL_DIR/backups/chatstorage"
   chmod 700 "$LOCAL_DIR/backups" "$LOCAL_DIR/backups/chatstorage" 2>/dev/null || true
-  VENV_WA="$ROOT_DIR/.venv/bin/whatsapp-mcp"
-  if [[ ! -x "$VENV_WA" ]]; then
-    err "Missing $VENV_WA — run uv sync first"
-    exit 1
-  fi
+  VENV_PY="$ROOT_DIR/.venv/bin/python"
   cat > "$BACKUP_PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -608,7 +601,10 @@ EOF
 
   <key>ProgramArguments</key>
   <array>
-    <string>${VENV_WA}</string>
+    <string>$VENV_PY</string>
+    <string>-I</string>
+    <string>-m</string>
+    <string>whatsapp_mcp</string>
     <string>--backup-chat-db</string>
   </array>
 
@@ -644,11 +640,12 @@ EOF
   ok "Wrote weekly backup agent $BACKUP_PLIST_PATH (Sun 03:15, keep 3, skip if shrunk)"
   launchctl bootout "gui/${UID_NUM}/${BACKUP_LABEL}" 2>/dev/null || true
   launchctl bootstrap "gui/${UID_NUM}" "$BACKUP_PLIST_PATH"
-  # Take an initial backup now so the first week isn't empty.
-  if "$VENV_WA" --backup-chat-db >>"$LOCAL_DIR/backup.log" 2>&1; then
-    ok "Initial ChatStorage backup completed (see local/backups/chatstorage/)"
+  # Run the first backup with the same privacy attribution as scheduled backups.
+  if [[ "$LOCAL_OK" -eq 1 ]]; then
+    launchctl kickstart "gui/$UID_NUM/$BACKUP_LABEL"
+    ok "Initial backup started (see local/backup.log)"
   else
-    warn "Initial ChatStorage backup failed (needs Full Disk Access). Check local/backup.log"
+    warn "Skipped initial backup because live access is unverified. Weekly backups are scheduled."
   fi
 else
   warn "Skipped LaunchAgent install. Start manually anytime with: ./start-remote.sh"
@@ -657,7 +654,11 @@ fi
 # Final summary
 echo ""
 echo "${BOLD}================================================================${RESET}"
-echo "${GREEN}${BOLD}WhatsApp MCP is ready!${RESET}"
+if [[ "$INSTALL_LAUNCHD" -eq 1 && "${LOCAL_OK:-0}" -eq 0 ]]; then
+  warn "Installed, but live WhatsApp access is unverified. Check ./install.sh --status."
+else
+  ok "WhatsApp MCP installed."
+fi
 if [[ -n "$LIVE_PUBLIC_URL" ]]; then
   echo "  MCP URL (OAuth):  ${BOLD}${LIVE_PUBLIC_URL}/mcp${RESET}"
   echo "  Dashboard:        ${LIVE_PUBLIC_URL}/  ${DIM}(passphrase; copy cloud-agent fields)${RESET}"

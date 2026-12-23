@@ -4,6 +4,7 @@
   let CATALOG = [];
   let active = "list_chats";
   let reqSeq = 0;
+  let listArgs = {};
   let threadState = null; // { chat_id, chat_name, limit, offset, has_more }
 
   const $ = (id) => document.getElementById(id);
@@ -86,9 +87,10 @@
     if (!tool) return;
     $("formTitle").textContent = tool.label;
     const card = $("formCard");
-    card.replaceChildren(el("div", { className: "chip", text: "MCP · " + tool.id }));
+    card.replaceChildren(el("div", { className: "chip", text: (tool.id === "digest_media" ? "Viewer · " : "MCP · ") + tool.id }));
     const form = el("form");
     tool.fields.forEach((f) => {
+      if (f.hidden) return; // The pager supplies offset. A fresh search always starts at zero.
       const preset = presets[f.name] != null ? presets[f.name] : f.default;
       if (f.type === "checkbox") {
         form.appendChild(el("div", { className: "row" }, [
@@ -142,8 +144,15 @@
     return { res, data };
   }
 
-  function showRaw(data) {
-    $("rawJson").textContent = JSON.stringify(data, null, 2);
+  function showResponse(data) {
+    const args = data.arguments || {};
+    const note = data.name === "digest_media" ? "Viewer only" :
+      data.name === "get_media" ? "Browse preview · files stream separately" :
+      "Browse preview" + (args.offset ? " · offset " + args.offset : "");
+    window.mountResponse($("responseView"), {
+      toolbar: $("responseTabs"), readable: $("resultView"),
+      texts: data.agent_texts, source: data.source ?? data.result, note,
+    });
   }
 
   function renderMeta(name, data, ok) {
@@ -165,12 +174,14 @@
   async function runTool(name, args) {
     const seq = ++reqSeq;
     const view = $("resultView");
+    $("responseView").replaceChildren();
+    $("responseTabs").replaceChildren();
+    view.hidden = false;
     $("resultMeta").replaceChildren(el("span", { className: "chip", text: name }));
     view.replaceChildren(el("div", { className: "empty", text: "Loading…" }));
     try {
       const { res, data } = await apiTool(name, args);
       if (seq !== reqSeq) return;
-      showRaw(data);
       const ok = res.ok && !data.error;
       renderMeta(name, data, ok);
       if (!ok) {
@@ -179,6 +190,7 @@
         return;
       }
       view.replaceChildren(renderResult(name, data.result, args));
+      showResponse(data);
       if (name === "get_messages" && !args.offset && !args.oldest_first) {
         const list = $("threadList");
         if (list && list.lastElementChild) list.lastElementChild.scrollIntoView({ block: "end" });
@@ -198,16 +210,27 @@
       return wrap;
     }
 
-    if (name === "list_chats" && Array.isArray(result.chats)) {
+    if (name === "list_chats" && (Array.isArray(result.rows) || Array.isArray(result.chats))) {
       threadState = null;
-      setTitle("Chats");
-      if (!result.chats.length) wrap.appendChild(el("div", { className: "empty", text: "No chats" }));
-      result.chats.forEach((c) => {
-        wrap.appendChild(el("button", { className: "chat", type: "button", onClick: () => openChat(c) }, [
-          el("div", { className: "title", text: (c.name || c.jid || "Chat " + c.chat_id) + (c.unread_count ? " · " + c.unread_count + " unread" : "") }),
-          el("div", { className: "preview", text: c.last_message_preview || c.chat_type || "" }),
-        ]));
-      });
+      const offset = args.offset || 0;
+      const count = (result.rows || result.chats).length;
+      // Use the server's effective page size after it applies defaults and limits.
+      listArgs = result.next_offset != null ? { ...args, limit: count } : args;
+      setTitle(count ? "Chats · " + (offset + 1) + "–" + (offset + count) + " of " + result.total : "Chats");
+      if (offset || result.next_offset != null) {
+        const pager = el("div", { className: "thread-tools" });
+        function page(text, next) {
+          return el("button", {
+            className: "soft", type: "button", text,
+            onClick: () => showChats({ ...listArgs, offset: next }),
+          });
+        }
+        if (offset) pager.appendChild(page("← Previous", Math.max(0, offset - listArgs.limit)));
+        pager.appendChild(el("span", { className: "spacer" }));
+        if (result.next_offset != null) pager.appendChild(page("Next →", result.next_offset));
+        wrap.appendChild(pager);
+      }
+      wrap.appendChild(window.renderChatList(result, openChat));
       return wrap;
     }
 
@@ -226,11 +249,11 @@
           has_more: !!result.has_more,
           args: Object.assign({}, args),
         };
-        setTitle(threadState.chat_name);
+        setTitle(threadState.chat_name + " · chat_id=" + chat.chat_id);
         wrap.appendChild(threadToolbar());
       } else if (name === "get_message_context") {
         const chatName = (result.chat && (result.chat.chat_name || result.chat.name)) || "chat";
-        setTitle("Around message · " + chatName);
+        setTitle("Around message · " + chatName + " · chat_id=" + result.chat.chat_id);
         wrap.appendChild(el("div", { className: "ctx-banner", text: "Messages before and after #" + (result.target_message_id || "?") + " (highlighted)." }));
       } else if (fromSearch) {
         setTitle("Search results");
@@ -240,6 +263,45 @@
       result.messages.forEach((m) => list.appendChild(renderMessage(m, { showAround: fromSearch, inThread })));
       if (!result.messages.length) list.appendChild(el("div", { className: "empty", text: "No messages" }));
       wrap.appendChild(list);
+      return wrap;
+    }
+
+    if (name === "get_recent_activity") {
+      setTitle(result.total_messages_returned + " recent messages · " + result.active_chat_count + " chats");
+      if (result.has_more) wrap.appendChild(el("div", { className: "ctx-banner", text: "Showing the newest messages. Increase the limit for more." }));
+      if (!result.chats.length) wrap.appendChild(el("div", { className: "empty", text: "No recent messages" }));
+      for (const chat of result.chats) {
+        wrap.appendChild(chatButton({ chat_id: chat.chat_id, name: chat.chat_name }));
+        for (const m of chat.messages) wrap.appendChild(renderMessage(m, { showAround: true }));
+      }
+      return wrap;
+    }
+
+    if (name === "get_chat_info") {
+      setTitle(result.name || "Chat info");
+      wrap.appendChild(chatButton(result));
+      wrap.appendChild(el("div", { className: "msg" }, [
+        el("div", { className: "who", text: [result.chat_type, result.jid, result.phone_number].filter(Boolean).join(" · ") }),
+        el("div", { className: "body", text: result.stored_message_count + " stored · " + result.sent_by_me_count + " sent by me · " + result.starred_count + " starred" }),
+        el("div", { className: "who", text: [result.first_message_date, result.last_message_date].map(fmtTime).filter(Boolean).join(" – ") })
+      ]));
+      for (const p of result.participants || []) {
+        wrap.appendChild(el("div", { className: "msg" }, [
+          el("div", { className: "who", text: [p.name, p.is_admin && "Admin", !p.is_active && "Former member"].filter(Boolean).join(" · ") }),
+          el("div", { className: "body", text: [p.jid, p.phone_number].filter(Boolean).join(" · ") })
+        ]));
+      }
+      return wrap;
+    }
+
+    if (name === "get_stats") {
+      setTitle("Statistics");
+      wrap.appendChild(el("div", { className: "msg" }, [
+        el("div", { className: "who", text: [result.earliest_message_date, result.latest_message_date].map(fmtTime).filter(Boolean).join(" – ") }),
+        el("div", { className: "body", text: result.total_messages + " messages · " + result.sent_by_me + " sent by me" }),
+        el("div", { className: "body", text: Object.entries(result.chats_by_type).map(([k, v]) => k + " " + v).join(" · ") })
+      ]));
+      for (const c of result.top_chats) wrap.appendChild(chatButton(c, " · " + c.message_count + " messages"));
       return wrap;
     }
 
@@ -274,9 +336,18 @@
     return wrap;
   }
 
+  function chatButton(chat, suffix = "") {
+    return el("div", { className: "thread-tools" }, [
+      el("button", {
+        className: "soft", type: "button", onClick: () => openChat(chat),
+        text: (chat.name || "Chat") + " · chat_id=" + chat.chat_id + suffix + " →"
+      })
+    ]);
+  }
+
   function threadToolbar() {
     const bar = el("div", { className: "thread-tools", id: "threadTools" }, [
-      el("button", { className: "soft", type: "button", text: "← Chats", onClick: () => selectTool("list_chats", {}, { autoload: true }) }),
+      el("button", { className: "soft", type: "button", text: "← Chats", onClick: () => showChats(listArgs) }),
       el("span", { className: "spacer" }),
     ]);
     if (threadState.has_more && !threadState.args.oldest_first) {
@@ -290,12 +361,14 @@
     const list = $("threadList");
     btn.disabled = true;
     btn.textContent = "Loading…";
+    const seq = reqSeq;
     const nextOffset = threadState.offset + threadState.limit;
     const args = Object.assign({}, threadState.args, { offset: nextOffset });
     try {
       const { res, data } = await apiTool("get_messages", args);
-      showRaw(data);
+      if (seq !== reqSeq) return;
       if (!res.ok || data.error) throw new Error(data.error || res.statusText);
+      showResponse(data);
       const msgs = (data.result && data.result.messages) || [];
       const sc = scroller();
       const anchor = list.firstElementChild;
@@ -319,6 +392,11 @@
     }
   }
 
+  function showChats(args) {
+    selectTool("list_chats", args);
+    runTool("list_chats", args);
+  }
+
   function openChat(c) {
     const args = { chat_id: c.chat_id, limit: 50 };
     selectTool("get_messages", args);
@@ -338,6 +416,8 @@
       className: "meta-line",
       text: [
         meta.message_type || "media",
+        "message_id=" + meta.message_id,
+        "chat_id=" + meta.chat_id,
         meta.filename || "",
         mime,
         meta.size_bytes != null ? fmtSize(meta.size_bytes) : "",
@@ -411,7 +491,13 @@
         slot.replaceChildren(el("div", { className: "errbox", text: data.error || "Failed to load media" }));
         return;
       }
-      slot.replaceChildren(renderMediaResult(data.result));
+      const media = renderMediaResult(data.result);
+      const panel = el("div");
+      slot.replaceChildren(panel, media);
+      window.mountResponse(panel, {
+        readable: media, texts: data.agent_texts, source: data.source,
+        note: "Attachment preview · message_id=" + m.message_id
+      });
       btn.scrollIntoView({ block: "nearest", behavior: "smooth" });
     } catch (err) {
       slot.replaceChildren(el("div", { className: "errbox", text: String(err) }));
@@ -457,8 +543,13 @@
       text,
     ]);
     return el("div", { className: "msg" + (m.from_me ? " me" : "") + (m.is_target ? " target" : "") }, [
-      el("div", { className: "who" }, [el("span", { text: who }), el("span", { text: fmtTime(m.timestamp) || "#" + m.message_id })]),
+      el("div", { className: "who" }, [el("span", { text: who }), el("span", { text: [fmtTime(m.timestamp), "#" + m.message_id].filter(Boolean).join(" · ") })]),
       body,
+      media.digest ? renderDigestFields(media.digest, window.attachmentLabel(type, true) + " (short digest)") : null,
+      media.digest_detail && media.digest_detail !== media.digest ? el("details", { className: "saved-detail" }, [
+        el("summary", { text: "Attachment details" }),
+        el("div", { className: "body", text: media.digest_detail }),
+      ]) : null,
       actions.length ? el("div", { className: "actions" }, actions) : null,
       slot,
     ]);
@@ -469,7 +560,7 @@
     slot.classList.add("open");
     slot.replaceChildren(el("div", { className: "empty", text: "Digesting attachment…" }));
     try {
-      const { res, data } = await apiTool("digest_media", { message_id: m.message_id, short_words: 100 });
+      const { res, data } = await apiTool("digest_media", { message_id: m.message_id });
       if (!res.ok || data.error) {
         slot.replaceChildren(el("div", { className: "errbox", text: data.error || "Digest failed" }));
         return;
@@ -505,7 +596,7 @@
         status === "cached" ? "cached" : "fresh",
         result.kind || "",
         result.model || "",
-        result.short_words != null ? ("short ~" + result.short_words + " words") : "",
+        result.short_words != null ? ("short ≤ " + result.short_words + " words") : "",
         result.latency_ms != null ? (Math.round(result.latency_ms) + " ms") : "",
         result.cost_usd != null ? ("$" + Number(result.cost_usd).toFixed(4)) : "",
       ].filter(Boolean).join(" · "),

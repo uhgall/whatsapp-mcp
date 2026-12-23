@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import logging
 import mimetypes
 import os
+import plistlib
 import re
 import shutil
 import sqlite3
@@ -15,16 +17,23 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zipfile
-from contextlib import contextmanager
+from xml.parsers.expat import ExpatError
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
 from whatsapp_mcp.limits import (
+    DIGEST_CHAT_LANGUAGE_MAX_CHARS,
+    DIGEST_CHAT_LANGUAGE_SAMPLE,
     CHATS_DEFAULT,
     CHATS_MAX,
     CHATS_MIN,
+    CHAT_MEMBER_LIMIT,
+    CHAT_PREVIOUS_LIMIT,
+    CHAT_PREVIOUS_MINUTES,
+    CHAT_PREVIEW_CHARS,
     CONTACTS_DEFAULT,
     CONTACTS_MAX,
     CONTACTS_MIN,
@@ -334,6 +343,48 @@ def apple_ts_to_iso(ts: float | int | None) -> str | None:
         return None
 
 
+_PREVIEW_MESSAGE_CODES = tuple(
+    code for code, kind in MESSAGE_TYPES.items() if kind not in {"system", "ephemeral_notice", "call", "deleted"}
+)
+_ACKNOWLEDGEMENT = re.compile(
+    r"(?:like|reaction|protocol|(?:reaction\s*)?[👍👎❤♥👌👏🙏🙌💯✅🤝🔥😂🤣😍🥰\ufe0f\U0001f3fb-\U0001f3ff\s]+)",
+    re.IGNORECASE,
+)
+_PREVIEW_MEDIA_CODES = {1, 2, 3, 8, 11, 15}
+
+
+def _chat_preview(row: sqlite3.Row) -> tuple[str, str | None] | None:
+    """Keep the sender's words and the cached description separate within one preview budget."""
+
+    def clip(text: str, limit: int) -> str:
+        return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+    def useful(value: str | None) -> str:
+        if not isinstance(value, str):
+            return ""
+        value = value.strip()
+        if not value or looks_like_blob(value) or _ACKNOWLEDGEMENT.fullmatch(value):
+            return ""
+        return " ".join(value.split())
+
+    kind = row["ZMESSAGETYPE"]
+    digest = ""
+    if kind in _PREVIEW_MEDIA_CODES:
+        # A document's ZTEXT is normally its filename. Prefer the caption and saved description.
+        digest = useful(row["digest"])
+        text = useful(row["ZTITLE"])
+        if not text and (kind != 8 or not digest):
+            text = useful(row["ZTEXT"])
+    else:
+        text = useful(row["ZTEXT"]) or useful(row["ZTITLE"])
+    if not text and not digest:
+        return None
+    text = clip(text, CHAT_PREVIEW_CHARS)
+    remaining = CHAT_PREVIEW_CHARS - len(text)
+    description = clip(digest, remaining) if digest and remaining > 1 else None
+    return text, description
+
+
 def iso_to_apple_ts(value: str, *, end_of_day_if_date_only: bool = False) -> float:
     """Parse an ISO-8601 date or datetime string into an Apple CoreData timestamp."""
     raw = value.strip()
@@ -572,13 +623,24 @@ def _extract_ooxml_text(data: bytes, mime_type: str) -> str | None:
                 root = _read_zip_xml_safe(zf, "word/document.xml", budget)
                 if root is None:
                     return None
-                paragraphs: list[str] = []
-                for p in root.iter():
-                    if p.tag.endswith("}p") or p.tag == "p":
-                        parts = [t.text for t in p.iter() if (t.tag.endswith("}t") or t.tag == "t") and t.text]
-                        line = "".join(parts).strip()
-                        if line:
-                            paragraphs.append(line)
+
+                def paragraph_text(node: ET.Element) -> str:
+                    return "".join(t.text for t in node.iter() if t.tag.split("}")[-1] == "t" and t.text)
+
+                paragraphs = []
+                body = next((n for n in root.iter() if n.tag.split("}")[-1] == "body"), root)
+                for block in body:
+                    if block.tag.split("}")[-1] == "tbl":
+                        for row in block:
+                            if row.tag.split("}")[-1] == "tr":
+                                cells = [
+                                    " ".join(paragraph_text(p) for p in cell.iter() if p.tag.split("}")[-1] == "p")
+                                    for cell in row
+                                    if cell.tag.split("}")[-1] == "tc"
+                                ]
+                                paragraphs.append("\t".join(cells))
+                    elif text := paragraph_text(block):
+                        paragraphs.append(text)
                 return "\n".join(paragraphs) or None
 
             if kind == "pptx":
@@ -590,8 +652,12 @@ def _extract_ooxml_text(data: bytes, mime_type: str) -> str | None:
                 for idx, name in enumerate(slide_names, start=1):
                     root = _read_zip_xml_safe(zf, name, budget)
                     if root is None:
-                        continue
-                    texts = [t.text.strip() for t in root.iter() if (t.tag.endswith("}t") or t.tag == "t") and t.text and t.text.strip()]
+                        return None
+                    texts = [
+                        t.text.strip()
+                        for t in root.iter()
+                        if (t.tag.endswith("}t") or t.tag == "t") and t.text and t.text.strip()
+                    ]
                     if texts:
                         slides.append(f"--- Slide {idx} ---\n" + "\n".join(texts))
                 return "\n\n".join(slides) or None
@@ -602,17 +668,31 @@ def _extract_ooxml_text(data: bytes, mime_type: str) -> str | None:
                 if ss_root is not None:
                     for si in ss_root.iter():
                         if si.tag.endswith("}si") or si.tag == "si":
-                            parts = [t.text for t in si.iter() if (t.tag.endswith("}t") or t.tag == "t") and t.text]
+                            parts = [
+                                t.text for t in si.iter() if (t.tag.endswith("}t") or t.tag == "t") and t.text
+                            ]
                             shared.append("".join(parts))
                 sheet_names = sorted(
                     (n for n in zf.namelist() if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)),
                     key=lambda n: int(re.search(r"(\d+)", Path(n).stem).group(1)),  # type: ignore[union-attr]
                 )
+                workbook = _read_zip_xml_safe(zf, "xl/workbook.xml", budget)
+                rels = _read_zip_xml_safe(zf, "xl/_rels/workbook.xml.rels", budget)
+                labels = {}
+                if workbook is not None and rels is not None:
+                    targets = {
+                        rel.get("Id"): rel.get("Target", "").removeprefix("/").removeprefix("xl/") for rel in rels
+                    }
+                    for sheet in workbook.iter():
+                        if sheet.tag.split("}")[-1] == "sheet":
+                            rid = next((v for k, v in sheet.attrib.items() if k.endswith("}id")), None)
+                            if rid in targets and sheet.get("name"):
+                                labels["xl/" + targets[rid]] = sheet.get("name")
                 sheets_out: list[str] = []
                 for idx, name in enumerate(sheet_names, start=1):
                     root = _read_zip_xml_safe(zf, name, budget)
                     if root is None:
-                        continue
+                        return None
                     rows_out: list[str] = []
                     for row_el in root.iter():
                         if not (row_el.tag.endswith("}row") or row_el.tag == "row"):
@@ -624,7 +704,11 @@ def _extract_ooxml_text(data: bytes, mime_type: str) -> str | None:
                             c_type = c_el.attrib.get("t", "")
                             val = ""
                             if c_type == "inlineStr":
-                                val = "".join(t.text for t in c_el.iter() if (t.tag.endswith("}t") or t.tag == "t") and t.text)
+                                val = "".join(
+                                    t.text
+                                    for t in c_el.iter()
+                                    if (t.tag.endswith("}t") or t.tag == "t") and t.text
+                                )
                             else:
                                 v_el = next((ch for ch in c_el if ch.tag.endswith("}v") or ch.tag == "v"), None)
                                 if v_el is not None and v_el.text is not None:
@@ -633,11 +717,12 @@ def _extract_ooxml_text(data: bytes, mime_type: str) -> str | None:
                                         val = shared[s_idx] if s_idx < len(shared) else v_el.text
                                     else:
                                         val = v_el.text
-                            cells.append(val)
+                            ref = c_el.get("r")
+                            cells.append(f"{ref}={val}" if ref else val)
                         if any(cells):
                             rows_out.append("\t".join(cells))
                     if rows_out:
-                        sheets_out.append(f"--- Sheet {idx} ---\n" + "\n".join(rows_out))
+                        sheets_out.append(f"--- Sheet {labels.get(name,idx)} ---\n" + "\n".join(rows_out))
                 return "\n\n".join(sheets_out) or None
     except (zipfile.BadZipFile, OSError, ValueError):
         return None
@@ -667,6 +752,9 @@ class MediaAttachment:
     text_truncated: bool = False
     note: str | None = None
     duration_seconds: float | None = None
+    chat_jid: str | None = None
+    chat_type: str | None = None
+    sender_jid: str | None = None
 
     def to_metadata_dict(self) -> dict[str, Any]:
         meta: dict[str, Any] = {
@@ -681,6 +769,12 @@ class MediaAttachment:
             "full_media_downloaded": self.full_media_downloaded,
             "has_thumbnail": self.has_thumbnail,
         }
+        if self.chat_jid:
+            meta["chat_jid"] = self.chat_jid
+        if self.chat_type:
+            meta["chat_type"] = self.chat_type
+        if self.sender_jid:
+            meta["sender_jid"] = self.sender_jid
         if self.caption:
             meta["caption"] = self.caption
         if self.mime_type:
@@ -725,6 +819,28 @@ def resolve_db_dir(db_dir: str | Path | None = None) -> Path:
     return DEFAULT_DB_CANDIDATES[0].expanduser()
 
 
+def probe_chat_storage(db: Path) -> str:
+    """Check access to the schema without reading any messages or changing the database."""
+    try:
+        if not db.is_file():
+            return "missing"
+        with closing(sqlite3.connect(db.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)) as conn:
+            conn.execute("PRAGMA query_only = ON")
+            # Validate the schema without reading any chat data.
+            conn.execute("SELECT 1 FROM ZWACHATSESSION LIMIT 0")
+    except (PermissionError, sqlite3.OperationalError) as exc:
+        if isinstance(exc, PermissionError) or getattr(exc, "sqlite_errorcode", None) in (
+            sqlite3.SQLITE_CANTOPEN,
+            sqlite3.SQLITE_PERM,
+            sqlite3.SQLITE_READONLY,
+        ):
+            return "denied"
+        return "database_error"
+    except (OSError, sqlite3.DatabaseError):
+        return "database_error"
+    return "ok"
+
+
 class WhatsAppDBError(RuntimeError):
     """Raised when the WhatsApp SQLite database cannot be opened or queried."""
 
@@ -738,12 +854,16 @@ class WhatsAppRepository:
         *,
         cache_ttl_seconds: float = 30.0,
         search_index: Any | None = None,
+        digests: Any | None = None,
     ) -> None:
         self.db_dir = resolve_db_dir(db_dir)
         self.chat_db_path = self.db_dir / "ChatStorage.sqlite"
         self.contacts_db_path = self.db_dir / "ContactsV2.sqlite"
         self.lid_db_path = self.db_dir / "LID.sqlite"
         self.media_base_dir = self.db_dir / "Message"
+        bundle = next((p.name for p in DEFAULT_DB_CANDIDATES if p.name == self.db_dir.name), DEFAULT_DB_CANDIDATES[0].name)
+        self._preferences_path = self.db_dir / "Library" / "Preferences" / f"{bundle}.plist"
+        self._own_jid: str | None = None
         self._cache_ttl = cache_ttl_seconds
         self._contact_cache_loaded_at: float = 0.0
         self._contact_cache_sig: tuple[tuple[str, float], ...] = ()
@@ -752,6 +872,7 @@ class WhatsAppRepository:
         self._phone_jid_to_lid: dict[str, str] = {}
         self._media_item_cols: set[str] | None = None
         self.search_index = search_index
+        self.digests = digests or getattr(search_index, "digests", None)
 
     def _media_item_columns(self, conn: sqlite3.Connection) -> set[str]:
         if self._media_item_cols is None:
@@ -808,8 +929,8 @@ class WhatsAppRepository:
         except (PermissionError, sqlite3.OperationalError) as exc:
             raise WhatsAppDBError(
                 f"Unable to open '{path}' in read-only mode: {exc}. "
-                "On macOS, grant Full Disk Access to the terminal or host app running this MCP server "
-                "(System Settings -> Privacy & Security -> Full Disk Access)."
+                "For the macOS background service, run ./install.sh --permissions and "
+                "./install.sh --check-access on the host Mac."
             ) from exc
         try:
             yield conn
@@ -818,14 +939,26 @@ class WhatsAppRepository:
 
     def _files_signature(self) -> tuple[tuple[str, float], ...]:
         sig: list[tuple[str, float]] = []
-        for base in (self.chat_db_path, self.contacts_db_path, self.lid_db_path):
-            for suffix in ("", "-wal"):
+        for base in (self.chat_db_path, self.contacts_db_path, self.lid_db_path, self._preferences_path):
+            for suffix in ("", "-wal") if base.suffix == ".sqlite" else ("",):
                 p = Path(f"{base}{suffix}")
                 try:
                     sig.append((str(p), p.stat().st_mtime))
                 except OSError:
                     continue
         return tuple(sig)
+
+    def _read_own_jid(self) -> str | None:
+        # Never guess based on display name or activity. Database exports can lack preferences.
+        try:
+            with self._preferences_path.open("rb") as file:
+                prefs = plistlib.load(file)
+        except (OSError, ValueError, ExpatError, plistlib.InvalidFileException):
+            return None
+        jid = prefs.get("OwnJabberID") if isinstance(prefs, dict) else None
+        if isinstance(jid, str) and jid:
+            return self._lid_to_phone_jid.get(jid, jid)
+        return None
 
     def _ensure_contact_cache(self) -> None:
         now = time.monotonic()
@@ -997,6 +1130,7 @@ class WhatsAppRepository:
         }
         self._lid_to_phone_jid = lid_to_phone
         self._phone_jid_to_lid = phone_to_lid
+        self._own_jid = self._read_own_jid()
         self._contact_cache_sig = sig
         self._contact_cache_loaded_at = now
 
@@ -1083,6 +1217,14 @@ class WhatsAppRepository:
             raise ValueError(f"Chat with jid='{jid}' not found.")
         return row
 
+    def _add_contact_alias(self, chat: dict[str, Any]) -> None:
+        """Preserve the stored address and add its counterpart when known."""
+        jid = chat.get("chat_jid") or chat.get("jid")
+        if jid in self._phone_jid_to_lid:
+            chat["contact_lid"] = self._phone_jid_to_lid[jid]
+        elif jid in self._lid_to_phone_jid:
+            chat["contact_jid"] = self._lid_to_phone_jid[jid]
+
     def _format_chat(self, row: sqlite3.Row) -> dict[str, Any]:
         jid = row["ZCONTACTJID"] or ""
         session_type = row["ZSESSIONTYPE"]
@@ -1109,6 +1251,8 @@ class WhatsAppRepository:
         }
         if phone:
             result["phone_number"] = phone
+        if session_type == 0:
+            self._add_contact_alias(result)
         return result
 
     def _format_message(self, row: sqlite3.Row, *, include_chat: bool = False) -> dict[str, Any]:
@@ -1229,6 +1373,140 @@ class WhatsAppRepository:
 
         return item
 
+    def _list_name(self, jid: str | None, fallback: str | None) -> str:
+        """Keep opaque IDs out of the directory even for unresolved or former contacts."""
+        for name in (self.resolve_jid_name(jid), fallback):
+            name = (name or "").strip()
+            if not name or name == "Unknown" or name == jid or name.endswith(("@lid", "@s.whatsapp.net", "@g.us")):
+                continue
+            if not looks_like_blob(name) and not re.fullmatch(r"[+\d ()-]{7,}", name):
+                return name
+        return "Unknown"
+
+    def _list_members(
+        self, conn: sqlite3.Connection, group_ids: list[int]
+    ) -> dict[int, tuple[list[str], list[str | None], int]]:
+        """Read active members in get_chat_info order, resolving names only for the first ten."""
+        if not group_ids:
+            return {}
+        rows = conn.execute(
+            """
+            SELECT Z_PK, ZCHATSESSION, ZMEMBERJID, ZCONTACTNAME, ZFIRSTNAME
+            FROM ZWAGROUPMEMBER
+            WHERE ZISACTIVE=1 AND ZCHATSESSION IN (SELECT value FROM json_each(?))
+            ORDER BY ZCHATSESSION, ZISADMIN DESC, Z_PK
+            """,
+            (json.dumps(group_ids),),
+        )
+        names: dict[int, list[str]] = {}
+        jids: dict[int, list[str | None]] = {}
+        seen: dict[int, set[str | int]] = {}
+        for row in rows:
+            cid, jid = row["ZCHATSESSION"], row["ZMEMBERJID"]
+            # Keep active members with only a local name while merging phone/LID aliases.
+            key = self._lid_to_phone_jid.get(jid, jid) or row["Z_PK"]
+            members = seen.setdefault(cid, set())
+            if key == self._own_jid or key in members:
+                continue
+            members.add(key)
+            if len(members) <= CHAT_MEMBER_LIMIT:
+                name = self._list_name(jid, row["ZCONTACTNAME"] or row["ZFIRSTNAME"])
+                names.setdefault(cid, []).append(name)
+                jids.setdefault(cid, []).append(jid or None)
+        return {cid: (items, jids[cid], len(seen[cid]) - len(items)) for cid, items in names.items()}
+
+    def add_chat_headers(self, chats: list[dict[str, Any]]) -> None:
+        """Enrich the first row per chat with one batched roster read, including ranked search hits."""
+        headers: dict[int, dict[str, Any]] = {}
+        for chat in chats:
+            headers.setdefault(chat["chat_id"], chat)
+        groups = []
+        for cid, chat in headers.items():
+            if chat.get("chat_type") in ("group", "community"):
+                groups.append(cid)
+            elif chat.get("chat_type") == "direct":
+                self._add_contact_alias(chat)
+        if groups:
+            with self._connect(self.chat_db_path) as conn:
+                rosters = self._list_members(conn, groups)
+            for cid, (names, jids, more) in rosters.items():
+                headers[cid]["other_members"] = [
+                    {"name": name, "jid": jid} for name, jid in zip(names, jids, strict=True)
+                ]
+                if more:
+                    headers[cid]["more_members"] = more
+
+    def _list_previews(
+        self, conn: sqlite3.Connection, chats: dict[int, str], now: float
+    ) -> dict[int, list[list[Any]]]:
+        """Read small batches for the requested page. Go deeper only for chats still missing context."""
+        messages: dict[int, list[list[Any]]] = {cid: [] for cid in chats}
+        if not chats:
+            return messages
+        digest_field, digest_join = "NULL", ""
+        if self.digests:
+            self.digests.attach(conn)
+            digest_field, digest_join = "dc.short", self.digests.join
+
+        # Select just the latest IDs per chat before joining captions, people and stored digests.
+        # Exclude calls, tombstones and notices. Check the text for encoded events in Python.
+        sql = f"""
+            SELECT m.Z_PK AS message_id, m.ZCHATSESSION, m.ZMESSAGEDATE, m.ZISFROMME, m.ZMESSAGETYPE, m.ZTEXT, m.ZFROMJID,
+                   gm.ZMEMBERJID, gm.ZCONTACTNAME, gm.ZFIRSTNAME, mi.ZTITLE, {digest_field} AS digest
+            FROM json_each(?) ids JOIN ZWAMESSAGE m ON m.Z_PK IN (
+                SELECT w.Z_PK FROM ZWAMESSAGE w
+                WHERE w.ZCHATSESSION=ids.value
+                  AND w.ZMESSAGETYPE IN {_PREVIEW_MESSAGE_CODES}
+                ORDER BY w.ZMESSAGEDATE DESC, w.ZSORT DESC, w.Z_PK DESC LIMIT ? OFFSET ?
+            )
+            LEFT JOIN ZWAGROUPMEMBER gm ON gm.Z_PK=m.ZGROUPMEMBER
+            LEFT JOIN ZWAMEDIAITEM mi ON mi.Z_PK=m.ZMEDIAITEM
+            {digest_join}
+            ORDER BY m.ZCHATSESSION, m.ZMESSAGEDATE DESC, m.ZSORT DESC, m.Z_PK DESC
+        """
+        cutoff = now - CHAT_PREVIOUS_MINUTES * 60
+        pending = list(chats)
+        offset, batch = 0, 8
+        while pending:
+            scanned = dict.fromkeys(pending, 0)
+            for row in conn.execute(sql, (json.dumps(pending), batch, offset)):
+                cid = row["ZCHATSESSION"]
+                if cid not in scanned:
+                    continue
+                scanned[cid] += 1
+                items = messages[cid]
+                when = row["ZMESSAGEDATE"]
+                if items and (when is None or when < cutoff):
+                    del scanned[cid]
+                    continue
+                if items and when > now:
+                    continue
+                preview = _chat_preview(row)
+                if preview is None:
+                    continue
+                text, description = preview
+                if row["ZISFROMME"]:
+                    sender = "Me"
+                elif chats[cid]:
+                    sender = chats[cid]
+                else:
+                    sender = self._list_name(
+                        row["ZMEMBERJID"] or row["ZFROMJID"], row["ZCONTACTNAME"] or row["ZFIRSTNAME"]
+                    )
+                sender_jid = None if row["ZISFROMME"] else row["ZMEMBERJID"] or row["ZFROMJID"]
+                items.append([
+                    apple_ts_to_iso(when), sender, text, row["message_id"], sender_jid,
+                    MESSAGE_TYPES[row["ZMESSAGETYPE"]], description,
+                ])
+                if len(items) == CHAT_PREVIOUS_LIMIT + 1:
+                    del scanned[cid]
+            pending = [cid for cid, count in scanned.items() if count == batch]
+            offset += batch
+            batch = min(batch * 2, 256)
+        for items in messages.values():
+            items.reverse()
+        return messages
+
     def list_chats(
         self,
         *,
@@ -1237,10 +1515,12 @@ class WhatsAppRepository:
         include_archived: bool = True,
         include_hidden: bool = False,
         only_unread: bool = False,
+        include_preview: bool = True,
         limit: int = CHATS_DEFAULT,
         offset: int = 0,
     ) -> dict[str, Any]:
-        """List chats ordered by most recent message date."""
+        """One compact page ordered by WhatsApp activity, with independently dated message previews."""
+        now = time.time() - APPLE_EPOCH_OFFSET
         self._ensure_contact_cache()
         limit = max(CHATS_MIN, min(limit, CHATS_MAX))
         offset = max(0, offset)
@@ -1286,13 +1566,14 @@ class WhatsAppRepository:
 
         where_sql = " AND ".join(where)
         with self._connect(self.chat_db_path) as conn:
+            conn.execute("BEGIN")  # Keep counts and preview batches on the same read snapshot.
             total = conn.execute(
                 f"SELECT COUNT(*) FROM ZWACHATSESSION WHERE {where_sql}", params
             ).fetchone()[0]
             rows = conn.execute(
                 f"""
                 SELECT Z_PK, ZCONTACTJID, ZPARTNERNAME, ZSESSIONTYPE, ZLASTMESSAGEDATE,
-                       ZLASTMESSAGETEXT, ZMESSAGECOUNTER, ZUNREADCOUNT, ZARCHIVED
+                       ZUNREADCOUNT, ZARCHIVED
                 FROM ZWACHATSESSION
                 WHERE {where_sql}
                 ORDER BY COALESCE(ZLASTMESSAGEDATE, 0) DESC, Z_PK DESC
@@ -1301,12 +1582,45 @@ class WhatsAppRepository:
                 [*params, limit, offset],
             ).fetchall()
 
-        return {
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-            "chats": [self._format_chat(r) for r in rows],
-        }
+            groups = [row["Z_PK"] for row in rows if row["ZSESSIONTYPE"] in (1, 4)]
+            members = self._list_members(conn, groups)
+            names = {
+                row["Z_PK"]: self._list_name(row["ZCONTACTJID"], row["ZPARTNERNAME"])
+                if row["ZSESSIONTYPE"] == 0 else (row["ZPARTNERNAME"] or "Unnamed chat")
+                for row in rows
+            }
+            if include_preview:
+                # A direct chat's incoming sender is the other person. Groups need per-message names.
+                direct = {r["Z_PK"]: names[r["Z_PK"]] if r["ZSESSIONTYPE"] == 0 else "" for r in rows}
+                messages = self._list_previews(conn, direct, now)
+
+        columns = ["chat_id", "name", "chat_type", "last_activity", "unread_count", "members", "more_members",
+                   "member_jids", "chat_jid", "contact_lid", "contact_jid"]
+        table = []
+        for row in rows:
+            cid, kind = row["Z_PK"], row["ZSESSIONTYPE"]
+            people, jids, more = members.get(cid, ([], [], 0))
+            jid = row["ZCONTACTJID"]
+            values = [
+                cid, names[cid], SESSION_TYPES.get(kind, f"unknown({kind})"),
+                apple_ts_to_iso(row["ZLASTMESSAGEDATE"]), row["ZUNREADCOUNT"] or 0, people, more,
+                jids, jid, self._phone_jid_to_lid.get(jid), self._lid_to_phone_jid.get(jid),
+            ]
+            if include_preview:
+                values.append(messages[cid])
+            table.append(values)
+        end = offset + len(rows)
+        result: dict[str, Any] = {"total": total, "next_offset": end if end < total else None, "columns": columns}
+        if include_preview:
+            columns.append("messages")
+            result["message_columns"] = [
+                "timestamp", "sender", "text", "message_id", "sender_jid", "message_type", "attachment_description",
+            ]
+        archived = [r["Z_PK"] for r in rows if r["ZARCHIVED"]]
+        if archived:
+            result["archived_ids"] = archived
+        result["rows"] = table
+        return result
 
     def get_chat_info(self, *, chat_id: int | None = None, jid: str | None = None) -> dict[str, Any]:
         """Return detailed metadata and (for groups) participant list for a chat."""
@@ -1344,6 +1658,7 @@ class WhatsAppRepository:
                     info["group_created_at"] = apple_ts_to_iso(gi["ZCREATIONDATE"])
                     if gi["ZCREATORJID"]:
                         info["group_creator"] = self.resolve_jid_name(gi["ZCREATORJID"])
+                        info["group_creator_jid"] = gi["ZCREATORJID"]
 
             if chat_row["ZSESSIONTYPE"] in (1, 4):
                 members = conn.execute(
@@ -1356,8 +1671,17 @@ class WhatsAppRepository:
                     (pk,),
                 ).fetchall()
                 participants: list[dict[str, Any]] = []
+                seen: set[str] = set()
+                own_active = False
                 for m in members:
                     m_jid = m["ZMEMBERJID"] or ""
+                    key = self._lid_to_phone_jid.get(m_jid, m_jid)
+                    if key and key in seen:
+                        continue
+                    seen.add(key)
+                    if key == self._own_jid:
+                        own_active = bool(m["ZISACTIVE"])
+                        continue
                     p: dict[str, Any] = {
                         "jid": m_jid,
                         "name": self.resolve_jid_name(m_jid, fallback=m["ZCONTACTNAME"] or m["ZFIRSTNAME"]),
@@ -1368,7 +1692,10 @@ class WhatsAppRepository:
                     if phone:
                         p["phone_number"] = phone
                     participants.append(p)
-                info["participant_count"] = len([p for p in participants if p["is_active"]])
+                count = sum(p["is_active"] for p in participants)
+                info["participant_count"] = count + own_active
+                if self._own_jid:
+                    info["other_active_members"] = count
                 info["participants"] = participants
 
         return info
@@ -1518,171 +1845,25 @@ class WhatsAppRepository:
             "messages": [self._format_message(r, include_chat=False) for r in rows],
         }
 
-    def recent_chat_texts(self, chat_id: int, *, limit: int = 40, max_chars: int = 4_000) -> list[str]:
-        """Recent typed messages and media captions from one chat, oldest of the sample first."""
-        limit = max(1, min(int(limit), 80))
-        max_chars = max(200, int(max_chars))
-        skip_types = SYSTEM_MESSAGE_TYPES + (10, 14, 59)
-        skip_placeholders = ",".join("?" for _ in skip_types)
+    def chat_language_hint(self, chat_id: int) -> str:
+        """Only the language name leaves this local lookup. Never sample for a remote call."""
+        from whatsapp_mcp.digest_prompts import local_language_hint
+
         with self._connect(self.chat_db_path) as conn:
-            media_cols = self._media_item_columns(conn)
-            title_sql = "mi.ZTITLE" if "ZTITLE" in media_cols else "NULL"
             rows = conn.execute(
-                f"""
-                SELECT m.ZMESSAGETYPE, m.ZTEXT, {title_sql} AS MI_TITLE
-                FROM ZWAMESSAGE m
-                LEFT JOIN ZWAMEDIAITEM mi ON mi.ZMESSAGE = m.Z_PK
-                WHERE m.ZCHATSESSION = ?
-                  AND m.ZMESSAGETYPE NOT IN ({skip_placeholders})
-                ORDER BY COALESCE(m.ZMESSAGEDATE, 0) DESC, m.Z_PK DESC
-                LIMIT ?
+                """
+                SELECT substr(m.ZTEXT, 1, ?) AS body
+                FROM ZWAMESSAGE m JOIN ZWACHATSESSION cs ON cs.Z_PK=m.ZCHATSESSION
+                WHERE m.ZCHATSESSION=? AND cs.ZREMOVED=0 AND cs.ZSESSIONTYPE!=3
+                    AND m.ZMESSAGETYPE=0 AND length(trim(m.ZTEXT))>0
+                ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC LIMIT ?
                 """,
-                [int(chat_id), *skip_types, limit * 3],
-            ).fetchall()
-        texts: list[str] = []
-        used = 0
-        for row in rows:
-            msg_type = int(row["ZMESSAGETYPE"] or 0)
-            raw = row["ZTEXT"] if msg_type == 0 else (row["MI_TITLE"] or row["ZTEXT"])
-            if not isinstance(raw, str):
-                continue
-            text = raw.strip()
-            if not text or looks_like_blob(text):
-                continue
-            classified = classify_protocol_blob(text)
-            if classified is not None:
-                continue
-            if msg_type == 8 and "." in text and " " not in text:
-                continue
-            texts.append(text)
-            used += len(text)
-            if len(texts) >= limit or used >= max_chars:
-                break
-        texts.reverse()
-        return texts
-
-    def _filtered_messages_for_ids(
-        self,
-        message_ids: list[int],
-        *,
-        chat_id: int | None,
-        jid: str | None,
-        after_apple: float | None,
-        before_apple: float | None,
-        type_codes: tuple[int, ...] | None,
-        starred_only: bool,
-    ) -> list[sqlite3.Row]:
-        """Load messages that pass the same chat, date, type, and star filters as search."""
-        if not message_ids:
-            return []
-        with self._connect(self.chat_db_path) as conn:
-            where = ["cs.ZREMOVED = 0", "cs.ZSESSIONTYPE != 3"]
-            params: list[Any] = []
-            if chat_id is not None or jid:
-                chat_row = self._resolve_chat_row(conn, chat_id=chat_id, jid=jid)
-                where.append("m.ZCHATSESSION = ?")
-                params.append(chat_row["Z_PK"])
-            if after_apple is not None:
-                where.append("m.ZMESSAGEDATE >= ?")
-                params.append(after_apple)
-            if before_apple is not None:
-                where.append("m.ZMESSAGEDATE <= ?")
-                params.append(before_apple)
-            if type_codes is not None:
-                where.append(f"m.ZMESSAGETYPE IN ({','.join('?' for _ in type_codes)})")
-                params.extend(type_codes)
-            if starred_only:
-                where.append("m.ZSTARRED = 1")
-            where_sql = " AND ".join(where)
-            rows: list[sqlite3.Row] = []
-            for start in range(0, len(message_ids), 400):
-                chunk = message_ids[start : start + 400]
-                placeholders = ",".join("?" for _ in chunk)
-                fetched = conn.execute(
-                    f"""
-                    {self._base_message_select(conn)}
-                    WHERE {where_sql} AND m.Z_PK IN ({placeholders})
-                    """,
-                    [*params, *chunk],
-                ).fetchall()
-                rows.extend(fetched)
-        return rows
-
-    def _search_fts_plus_digests(
-        self,
-        index: Any,
-        *,
-        query: str,
-        exact_phrase: bool,
-        sort: str,
-        chat_id: int | None,
-        jid: str | None,
-        resolved_chat_id: int | None,
-        after_apple: float | None,
-        before_apple: float | None,
-        type_codes: tuple[int, ...] | None,
-        starred_only: bool,
-        digest_ids: list[int],
-        limit: int,
-        offset: int,
-    ) -> dict[str, Any]:
-        """Merge full-text hits with messages found only in a long digest."""
-        window = offset + limit
-        text_ids = index.search_ids(
-            query,
-            exact_phrase=exact_phrase,
-            sort=sort,
-            chat_id=resolved_chat_id,
-            after_apple=after_apple,
-            before_apple=before_apple,
-            message_type_codes=type_codes,
-            starred_only=starred_only,
-            limit=window + 1,
-            offset=0,
-        )
-        if text_ids is None:
-            text_ids = []
-            text_has_more = False
-        else:
-            text_has_more = len(text_ids) > window
-            text_ids = text_ids[:window]
-        rank = {message_id: position for position, message_id in enumerate(text_ids)}
-        seen: set[int] = set()
-        candidate_ids = [
-            message_id
-            for message_id in [*text_ids, *digest_ids]
-            if not (message_id in seen or seen.add(message_id))
-        ]
-        rows = self._filtered_messages_for_ids(
-            candidate_ids,
-            chat_id=chat_id,
-            jid=jid,
-            after_apple=after_apple,
-            before_apple=before_apple,
-            type_codes=type_codes,
-            starred_only=starred_only,
-        )
-        if sort == "relevance":
-            rows.sort(
-                key=lambda row: (
-                    rank.get(int(row["Z_PK"]), len(text_ids)),
-                    -(row["ZMESSAGEDATE"] or 0),
-                    -int(row["Z_PK"]),
-                )
+                (DIGEST_CHAT_LANGUAGE_MAX_CHARS, int(chat_id), DIGEST_CHAT_LANGUAGE_SAMPLE),
             )
-        else:
-            rows.sort(key=lambda row: (-(row["ZMESSAGEDATE"] or 0), -int(row["Z_PK"])))
-        page = rows[offset : offset + limit]
-        return {
-            "query": query,
-            "mode": "fts",
-            "sort": sort,
-            "limit": limit,
-            "offset": offset,
-            "has_more": len(rows) > offset + limit or text_has_more,
-            "count": len(page),
-            "messages": [self._format_message(row, include_chat=True) for row in page],
-        }
+            text = " ".join(
+                r["body"] for r in rows if isinstance(r["body"], str) and not looks_like_blob(r["body"])
+            )
+        return local_language_hint(text[:DIGEST_CHAT_LANGUAGE_MAX_CHARS])
 
     def search_messages(
         self,
@@ -1700,12 +1881,10 @@ class WhatsAppRepository:
         sort: str = "recent",
         limit: int = SEARCH_DEFAULT,
         offset: int = 0,
-        digest_message_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         """Search messages across all chats or within a specific chat.
 
-        ``digest_message_ids`` are messages whose stored long digest contains the
-        query (OCR or transcript). They are merged with text and caption matches.
+        Active short summaries, originals and translations participate in the same search.
 
         ``mode``:
           - ``auto`` (default): FTS5 sidecar once its initial build is done, else LIKE
@@ -1738,13 +1917,6 @@ class WhatsAppRepository:
 
         fts_ids: list[int] | None = None
         index_status: str | None = None
-        seen_digest: set[int] = set()
-        digest_ids = [
-            message_id
-            for message_id in (int(i) for i in (digest_message_ids or []))
-            if not (message_id in seen_digest or seen_digest.add(message_id))
-        ]
-
         index = self.search_index
         want_fts = mode_norm != "like" and bool(query and query.strip()) and not sender
         if want_fts and index is not None:
@@ -1758,23 +1930,6 @@ class WhatsAppRepository:
                             resolved_chat_id = int(chat_row["Z_PK"])
                     # Pick up messages that arrived since the last background refresh.
                     index.sync(self.chat_db_path, max_batches=2, blocking=False)
-                    if digest_ids:
-                        return self._search_fts_plus_digests(
-                            index,
-                            query=query.strip(),
-                            exact_phrase=exact_phrase,
-                            sort=sort_norm,
-                            chat_id=chat_id,
-                            jid=jid,
-                            resolved_chat_id=resolved_chat_id,
-                            after_apple=after_apple,
-                            before_apple=before_apple,
-                            type_codes=type_codes,
-                            starred_only=starred_only,
-                            digest_ids=digest_ids,
-                            limit=limit,
-                            offset=offset,
-                        )
                     fts_ids = index.search_ids(
                         query.strip(),
                         exact_phrase=exact_phrase,
@@ -1803,7 +1958,7 @@ class WhatsAppRepository:
                     fetched = conn.execute(
                         f"""
                         {self._base_message_select(conn)}
-                        WHERE m.Z_PK IN ({placeholders})
+                        WHERE cs.ZREMOVED=0 AND cs.ZSESSIONTYPE!=3 AND m.Z_PK IN ({placeholders})
                         """,
                         id_page,
                     ).fetchall()
@@ -1822,6 +1977,7 @@ class WhatsAppRepository:
 
         # LIKE path (explicit, or FTS unavailable / sender filter needs join logic)
         with self._connect(self.chat_db_path) as conn:
+            join = ""
             where: list[str] = ["cs.ZREMOVED = 0", "cs.ZSESSIONTYPE != 3"]
             params: list[Any] = []
 
@@ -1833,22 +1989,14 @@ class WhatsAppRepository:
             if query and query.strip():
                 q_clean = query.strip()
                 terms = [q_clean] if exact_phrase else [t for t in q_clean.split() if t]
-                text_clauses: list[str] = []
-                text_params: list[Any] = []
+                columns = ["m.ZTEXT", "mi.ZTITLE"]
+                if self.digests:
+                    self.digests.attach(conn)
+                    join = self.digests.join
+                    columns += ["dc.short", "dc.original", "dc.translation"]
                 for term in terms:
-                    like = f"%{_escape_like(term)}%"
-                    text_clauses.append("(m.ZTEXT LIKE ? ESCAPE '\\' OR mi.ZTITLE LIKE ? ESCAPE '\\')")
-                    text_params.extend([like, like])
-                parts: list[str] = []
-                if text_clauses:
-                    parts.append("(" + " AND ".join(text_clauses) + ")")
-                    params.extend(text_params)
-                if digest_ids:
-                    placeholders = ",".join("?" for _ in digest_ids)
-                    parts.append(f"m.Z_PK IN ({placeholders})")
-                    params.extend(digest_ids)
-                if parts:
-                    where.append("(" + " OR ".join(parts) + ")")
+                    where.append("(" + " OR ".join(f"{col} LIKE ? ESCAPE '\\'" for col in columns) + ")")
+                    params.extend([f"%{_escape_like(term)}%"] * len(columns))
 
             if sender:
                 self._apply_sender_filter(sender, where, params)
@@ -1872,6 +2020,7 @@ class WhatsAppRepository:
             rows = conn.execute(
                 f"""
                 {self._base_message_select(conn)}
+                {join}
                 WHERE {where_sql}
                 ORDER BY COALESCE(m.ZMESSAGEDATE, 0) DESC, m.Z_PK DESC
                 LIMIT ? OFFSET ?
@@ -2120,9 +2269,11 @@ class WhatsAppRepository:
                 ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC
                 LIMIT ?
                 """,
-                [*params, limit],
+                [*params, limit + 1],
             ).fetchall()
 
+        has_more = len(rows) > limit
+        rows = rows[:limit]
         grouped: dict[int, dict[str, Any]] = {}
         for row in reversed(rows):
             msg = self._format_message(row, include_chat=True)
@@ -2153,6 +2304,7 @@ class WhatsAppRepository:
             "since": cutoff_dt.isoformat().replace("+00:00", "Z"),
             "hours": hours,
             "total_messages_returned": len(rows),
+            "has_more": has_more,
             "active_chat_count": len(chats_list),
             "chats": chats_list,
         }
@@ -2226,11 +2378,16 @@ class WhatsAppRepository:
                         {
                             "chat_id": r["Z_PK"],
                             "name": name,
+                            "chat_jid": jid,
                             "chat_type": SESSION_TYPES.get(st, f"unknown({st})"),
                             "message_count": r["msg_count"],
                             "last_message_date": apple_ts_to_iso(r["last_date"]),
                         }
                     )
+
+        for chat in top:
+            if chat["chat_type"] == "direct":
+                self._add_contact_alias(chat)
 
         db_mtime = None
         try:
@@ -2259,6 +2416,7 @@ class WhatsAppRepository:
         *,
         after_apple: float | None = None,
         limit: int = DIGEST_SCAN_LIMIT,
+        offset: int = 0,
         message_type_codes: tuple[int, ...] | None = None,
     ) -> list[int]:
         """Newest message ids whose attachment file is already on disk.
@@ -2271,6 +2429,8 @@ class WhatsAppRepository:
         codes = message_type_codes or DIGESTABLE_MESSAGE_TYPE_CODES
         placeholders = ",".join("?" for _ in codes)
         where = [
+            "cs.ZREMOVED = 0",
+            "cs.ZSESSIONTYPE != 3",
             "mi.ZMEDIALOCALPATH IS NOT NULL",
             "TRIM(mi.ZMEDIALOCALPATH) != ''",
             f"m.ZMESSAGETYPE IN ({placeholders})",
@@ -2285,20 +2445,26 @@ class WhatsAppRepository:
                 SELECT m.Z_PK AS message_id, mi.ZMEDIALOCALPATH AS local_path
                 FROM ZWAMESSAGE m
                 JOIN ZWAMEDIAITEM mi ON m.ZMEDIAITEM = mi.Z_PK
+                JOIN ZWACHATSESSION cs ON cs.Z_PK = m.ZCHATSESSION
                 WHERE {" AND ".join(where)}
-                ORDER BY m.ZMESSAGEDATE DESC
-                LIMIT ?
+                ORDER BY m.ZMESSAGEDATE DESC, m.Z_PK DESC
                 """,
-                [*params, limit * 4],
-            ).fetchall()
-        found: list[int] = []
-        for row in rows:
-            path = self._resolve_media_path(row["local_path"])
-            if path is None or not path.is_file() or path.stat().st_size <= 0:
-                continue
-            found.append(int(row["message_id"]))
-            if len(found) >= limit:
-                break
+                params,
+            )
+            found: list[int] = []
+            for row in rows:
+                path = self._resolve_media_path(row["local_path"])
+                try:
+                    if path is None or not path.is_file() or path.stat().st_size <= 0:
+                        continue
+                except OSError:
+                    continue
+                if offset > 0:
+                    offset -= 1
+                    continue
+                found.append(int(row["message_id"]))
+                if len(found) >= limit:
+                    break
         return found
 
     def get_media(
@@ -2348,6 +2514,9 @@ class WhatsAppRepository:
             "message_id": message_id,
             "chat_id": chat_id,
             "chat_name": chat_name,
+            "chat_jid": formatted["chat_jid"],
+            "chat_type": formatted["chat_type"],
+            "sender_jid": formatted.get("sender_jid"),
             "message_type": msg_type,
             "timestamp": timestamp,
             "sender_name": sender_name,
@@ -2448,7 +2617,7 @@ class WhatsAppRepository:
         except PermissionError as exc:
             raise WhatsAppDBError(
                 f"Unable to read media file '{target_path}': {exc}. "
-                "On macOS, grant Full Disk Access to the terminal or host app running this MCP server."
+                "For the macOS background service, check ./install.sh --permissions on the host Mac."
             ) from exc
         except OSError as exc:
             raise WhatsAppDBError(f"Unable to read media file '{target_path}': {exc}") from exc

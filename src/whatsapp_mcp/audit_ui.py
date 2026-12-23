@@ -57,6 +57,7 @@ VIEWER_API_HEADERS = {
 }
 
 VIEWER_PUBLIC_PREFIXES = (
+    "/api/ready",
     "/logs",
     "/api/logs",
     "/browse",
@@ -70,7 +71,8 @@ VIEWER_PUBLIC_PREFIXES = (
 
 def is_viewer_path(path: str) -> bool:
     return (
-        path == "/logs"
+        path == "/api/ready"
+        or path == "/logs"
         or path.startswith("/logs/")
         or path == "/api/logs"
         or path.startswith("/api/logs/")
@@ -226,16 +228,9 @@ def _render_login_html(*, error: str | None = None, status_code: int = 200) -> H
     return HTMLResponse(load_page("login.html", error=err_html), status_code=status_code, headers=VIEWER_HTML_HEADERS)
 
 
-LOGOUT_FORM = (
-    '<form method="post" action="/logs/logout" class="logout-form">'
-    '<button type="submit" class="btn btn-ghost ghost" title="Sign out">Sign out</button>'
-    "</form>"
-)
-
-
-def render_dashboard_html(*, show_logout: bool = False) -> str:
+def render_dashboard_html(*, request: Request | None = None, show_logout: bool = False) -> str:
     """Render the Activity Log viewer page."""
-    return load_page("logs.html", logout=LOGOUT_FORM if show_logout else "")
+    return load_page("logs.html", request=request, show_logout=show_logout)
 
 
 def _parse_float_param(request: Request, name: str) -> float | None:
@@ -278,7 +273,7 @@ def _build_viewer_handlers(
         if not ok:
             return _unauthorized(request, is_html=True)
         return HTMLResponse(
-            render_dashboard_html(show_logout=is_remote),
+            render_dashboard_html(request=request, show_logout=is_remote),
             headers=VIEWER_HTML_HEADERS,
         )
 
@@ -305,6 +300,8 @@ def _build_viewer_handlers(
             query=request.query_params.get("q") or None,
             hours=_parse_float_param(request, "hours"),
             media_only=media_only,
+            summaries_only=request.query_params.get("summaries_only") == "1",
+            event_id=_parse_int_param(request, "event_id", 0) if "event_id" in request.query_params else None,
             limit=_parse_int_param(request, "limit", 50),
             offset=_parse_int_param(request, "offset", 0),
         )

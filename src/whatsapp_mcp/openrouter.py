@@ -33,10 +33,7 @@ def _message_text(message: dict[str, Any]) -> str:
         joined = "\n".join(bit for bit in bits if bit.strip())
         if joined.strip():
             return joined
-    for key in ("reasoning", "reasoning_content"):
-        value = message.get(key)
-        if isinstance(value, str) and value.strip():
-            return value
+    # Provider reasoning is never a completed assistant answer.
     return content if isinstance(content, str) else ""
 
 

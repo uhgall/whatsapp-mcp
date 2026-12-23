@@ -1,0 +1,907 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>WhatsApp MCP · Response preview</title>
+<style>
+* { box-sizing: border-box }
+:root { color-scheme:dark; --bg:#0c1220; --fg:#e8eef9; --panel:#121a2b; --border:#243149; --muted:#a1b2ca; --accent:#46df99; --dim:#103129; --code:#0e1626; --key:#9fbfff; --num:#e7bf89; --mono:ui-monospace, "SFMono-Regular", Menlo, monospace }
+:root.light { color-scheme:light; --bg:#f4f6fa; --fg:#0f172a; --panel:white; --border:#d6dfed; --muted:#53647a; --accent:#097346; --dim:#def6eb; --code:#fafbfd; --key:#224ba0; --num:#954904 }
+body { margin:0; background:var(--bg); color:var(--fg); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif }
+header, .row, .toolbar, nav { display:flex; align-items:center; gap:12px }
+header { padding:14px 4%; border-bottom:1px solid var(--border) }
+h1, h2, p { margin:0 }
+h1 { font-size:16px }
+h2 { font:600 19px var(--mono); letter-spacing:-.4px }
+p,small,.muted { color:var(--muted); font-size:13px }
+button, select { font:inherit; color:inherit; cursor:pointer; padding:7px 12px; background:var(--panel); border:1px solid var(--border); border-radius:8px }
+button:hover, select:hover { border-color:var(--accent) }
+button:focus-visible, select:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+.logo { border-radius:10px; background:linear-gradient(120deg,#3dd68c,#14a373); width:36px; height:36px; color:#051f16; font-weight:800; font-size:17px; display:grid; place-items:center }
+.right { margin-left:auto }
+main { max-width:1420px; margin:0 auto; padding:28px 4% }
+.toolbar { justify-content:space-between; flex-wrap:wrap; padding:0 0 22px }
+.tool { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+select { font:600 14px var(--mono); padding:10px 14px }
+nav { border:1px solid var(--border); padding:4px; gap:3px; border-radius:11px; background:var(--panel) }
+nav button { font-weight:550; font-size:13px; color:var(--muted); border:0; background:transparent }
+nav button[aria-pressed="true"] { color:var(--accent); background:var(--dim) }
+.section { display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:8px; margin:6px 0 16px }
+h3 { font-size:14px; margin:0 }
+#panes { display:grid; grid-template-columns:minmax(0,1fr); gap:16px }
+#panes.both { grid-template-columns:minmax(0,1fr) minmax(0,1fr) }
+article { background:var(--panel); border:1px solid var(--border); border-radius:14px; overflow:hidden; min-width:0; align-self:start }
+article .row { padding:12px 16px; border-bottom:1px solid var(--border); gap:10px }
+article button { padding:4px 10px; font-size:12px; font-weight:600 }
+.count { color:var(--muted); background:var(--bg); font-size:12px; font-variant-numeric:tabular-nums; padding:3px 9px; border-radius:99px }
+#agentCount { color:var(--accent); background:var(--dim) }
+pre { font:13px/1.68 var(--mono); max-height:min(63vh,710px); margin:0; white-space:pre-wrap; overflow-wrap:anywhere; padding:18px; background:var(--code); tab-size:2; overflow:auto }
+#agent { line-height:1.9 }
+#attachment { border-top:1px solid var(--border); padding:14px 16px; line-height:1.85 }
+#attachment strong { display:block; font-size:12px; color:var(--muted); font-weight:500 }
+.key { color:var(--key) }
+.num { color:var(--num) }
+.string { color:var(--accent) }
+footer { color:var(--muted); font-size:12px; margin-top:18px }
+@media (max-width:870px) {
+ #panes.both { grid-template-columns:minmax(0,1fr) }
+ main { padding-top:18px }
+ .toolbar { padding-bottom:12px }
+ #hint { display:none }
+ pre { padding:14px; font-size:12px }
+ header { gap:9px }
+ .logo { width:30px; height:30px; font-size:14px }
+ h1 { font-size:15px }
+ .row .count { font-size:11px }
+}
+@media (max-width:430px) {
+ nav { width:100%; justify-content:space-around }
+ nav button { padding:6px 7px }
+ article .row { padding:12px; gap:6px }
+ header button { font-size:12px }
+ h2 { font-size:17px }
+}
+
+body { min-height:100vh }
+header { background:var(--panel) }
+main { max-width:1160px }
+main.wide { max-width:1660px }
+h2 { font:600 19px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; letter-spacing:-.25px }
+h3 { font-weight:600 }
+.tool select { min-width:230px }
+.toolbar { border-bottom:1px solid var(--border); margin-bottom:24px }
+nav button { white-space:nowrap }
+.section { margin-bottom:14px }
+#hint { font:500 12px/1.45 var(--mono); color:var(--muted) }
+#agentPane h3 { color:var(--accent) }
+#currentPane h3 { color:var(--muted) }
+#agentPane { border-color:color-mix(in srgb,var(--accent) 35%,var(--border)) }
+#agent,#current { font:13px/1.95 var(--mono); padding:22px; max-height:70vh; tab-size:2 }
+#agentPane .count { background:var(--dim); color:var(--accent) }
+#panes [hidden] { display:none }
+#agentPane,.wire { min-width:0 }
+.stamp { color:var(--muted) }
+.ref { color:var(--accent) }
+.head { color:var(--fg); font-weight:650 }
+.att { color:var(--num) }
+#note { border-top:1px solid var(--border); padding:12px 20px; font-size:13px; line-height:1.6 }
+#attachment { padding:14px 20px }
+#attachment span { font:13px var(--mono) }
+footer { margin:16px 1px; line-height:1.8 }
+code { font:12px var(--mono); color:var(--fg) }
+#footnote { color:var(--muted) }
+@media (max-width:1150px){ #panes.both { grid-template-columns:minmax(0,1fr) } }
+@media (max-width:620px){
+ .toolbar { gap:12px; margin-bottom:18px }
+ .tool { flex:1; flex-wrap:nowrap; width:100% }
+ .tool select { flex:1; max-width:100%; min-width:0 }
+ nav { justify-content:space-around; width:100% }
+ nav button { font-size:12px; padding:7px }
+ #agent,#current,#source { font-size:12px; padding:12px 14px; max-height:none; line-height:1.7 }
+ .section { margin-bottom:12px }
+ article .row { padding:11px 13px }
+ h2 {font-size:17px}
+ #note,#attachment { padding:12px 14px }
+ .logo {flex-shrink:0}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="logo" aria-hidden="true">W</div>
+  <div><h1>WhatsApp MCP · Tool responses</h1><p>Live format · Synthetic examples</p></div>
+  <button id="theme" class="right" type="button">Light</button>
+</header>
+<main id="main">
+  <div class="toolbar">
+    <div class="tool"><label for="which" class="muted">Tool</label><select id="which"></select></div>
+    <nav aria-label="Response view">
+      <button type="button" data-mode="agent" aria-pressed="true">Agent text</button>
+      <button type="button" data-mode="both" aria-pressed="false">Compare</button>
+      <button type="button" data-mode="source" aria-pressed="false">Source JSON</button>
+    </nav>
+  </div>
+  <div class="section"><h2 id="caption">Browse recent conversations</h2><small id="hint"></small></div>
+  <div id="panes">
+    <article id="agentPane">
+      <div class="row"><h3>Agent text</h3><span id="agentCount" class="count"></span>
+        <button class="right" type="button" data-copy="agent" aria-label="Copy agent text">Copy</button></div>
+      <pre id="agent" tabindex="0">Group chat name: "Weekend" · chat_id=7 · 1000007@g.us
+Alex (1001@lid), Sam (1003@lid)
+2026-12-20T06:10:00Z #81 Alex: Can we meet at six?
+2026-12-20T06:11:00Z #82 Me: Yes
+2026-12-20T06:14:00Z #83 Sam: Here’s the map.
+  Attached: Photo of: "A map of Willow Park showing the east entrance beside the lake." (short digest)
+2026-12-20T06:15:00Z #84 Alex: See you by the lake!
+
+Chat with Mia (2001@lid) chat_id=8 · 12025550123@s.whatsapp.net
+2026-12-20T05:02:00Z #80 Mia: See you on Monday.</pre>
+      <div id="attachment" hidden><strong>Separate MCP content block</strong><span></span></div>
+      <p id="note"></p>
+    </article>
+    <article id="currentPane" hidden>
+      <div class="row"><h3>Earlier format</h3><span id="currentCount" class="count"></span>
+        <button class="right" type="button" data-copy="current" aria-label="Copy earlier text">Copy</button></div>
+      <pre id="current" tabindex="0"></pre>
+    </article>
+    <article id="sourcePane" hidden>
+      <div class="row"><h3>Source JSON</h3><span id="sourceCount" class="count"></span>
+        <button class="right" type="button" data-copy="source" aria-label="Copy source JSON">Copy</button></div>
+      <pre id="source" tabindex="0"></pre>
+    </article>
+  </div>
+  <footer>
+    <div id="follow">Use <code>#83</code> with <code>get_media(message_id=83)</code> or <code>get_message_context(message_id=83)</code>.</div>
+    <div id="footnote">Choose Compare to see the earlier format alongside the current one. Token counts use o200k_base for plain text and compact JSON, excluding media.</div>
+  </footer>
+</main>
+<script>
+const samples=[
+  {
+    "name": "list_chats",
+    "title": "Browse recent conversations",
+    "source": {
+      "total": 2,
+      "next_offset": null,
+      "columns": [
+        "chat_id",
+        "name",
+        "chat_type",
+        "last_activity",
+        "unread_count",
+        "members",
+        "more_members",
+        "member_jids",
+        "chat_jid",
+        "contact_lid",
+        "contact_jid",
+        "messages"
+      ],
+      "message_columns": [
+        "timestamp",
+        "sender",
+        "text",
+        "message_id",
+        "sender_jid",
+        "message_type",
+        "attachment_description"
+      ],
+      "rows": [
+        [
+          7,
+          "Weekend",
+          "group",
+          "2026-12-20T06:15:00Z",
+          2,
+          [
+            "Alex",
+            "Sam"
+          ],
+          0,
+          [
+            "1001@lid",
+            "1003@lid"
+          ],
+          "1000007@g.us",
+          null,
+          null,
+          [
+            [
+              "2026-12-20T06:10:00Z",
+              "Alex",
+              "Can we meet at six?",
+              81,
+              "1001@lid",
+              "text",
+              null
+            ],
+            [
+              "2026-12-20T06:11:00Z",
+              "Me",
+              "Yes",
+              82,
+              null,
+              "text",
+              null
+            ],
+            [
+              "2026-12-20T06:14:00Z",
+              "Sam",
+              "Here’s the map.",
+              83,
+              "1003@lid",
+              "image",
+              "A map of Willow Park showing the east entrance beside the lake."
+            ],
+            [
+              "2026-12-20T06:15:00Z",
+              "Alex",
+              "See you by the lake!",
+              84,
+              "1001@lid",
+              "text",
+              null
+            ]
+          ]
+        ],
+        [
+          8,
+          "Mia",
+          "direct",
+          "2026-12-20T05:02:00Z",
+          0,
+          [],
+          0,
+          [],
+          "12025550123@s.whatsapp.net",
+          "2001@lid",
+          null,
+          [
+            [
+              "2026-12-20T05:02:00Z",
+              "Mia",
+              "See you on Monday.",
+              80,
+              "12025550123@s.whatsapp.net",
+              "text",
+              null
+            ]
+          ]
+        ]
+      ]
+    },
+    "agent": "Group chat name: \"Weekend\" · chat_id=7 · 1000007@g.us\nAlex (1001@lid), Sam (1003@lid)\n2026-12-20T06:10:00Z #81 Alex: Can we meet at six?\n2026-12-20T06:11:00Z #82 Me: Yes\n2026-12-20T06:14:00Z #83 Sam: Here’s the map.\n  Attached: Photo of: \"A map of Willow Park showing the east entrance beside the lake.\" (short digest)\n2026-12-20T06:15:00Z #84 Alex: See you by the lake!\n\nChat with Mia (2001@lid) chat_id=8 · 12025550123@s.whatsapp.net\n2026-12-20T05:02:00Z #80 Mia: See you on Monday.",
+    "blocks": [],
+    "tokens": [
+      191,
+      351
+    ],
+    "note": "The roster shows other members. Your messages still say “Me”."
+  },
+  {
+    "name": "get_messages",
+    "title": "Read a conversation",
+    "source": {
+      "chat": {
+        "chat_id": 7,
+        "name": "Weekend",
+        "chat_type": "group",
+        "jid": "1000007@g.us",
+        "other_members": [
+          {
+            "name": "Alex",
+            "jid": "1001@lid"
+          },
+          {
+            "name": "Sam",
+            "jid": "1003@lid"
+          }
+        ]
+      },
+      "total_matching": 4,
+      "limit": 50,
+      "offset": 0,
+      "has_more": false,
+      "messages": [
+        {
+          "message_id": 81,
+          "timestamp": "2026-12-20T06:10:00Z",
+          "sender_name": "Alex",
+          "from_me": false,
+          "message_type": "text",
+          "text": "Can we meet at six?",
+          "sender_jid": "1001@lid"
+        },
+        {
+          "message_id": 82,
+          "timestamp": "2026-12-20T06:11:00Z",
+          "sender_name": "Me",
+          "from_me": true,
+          "message_type": "text",
+          "text": "Yes",
+          "parent_message_id": 81
+        },
+        {
+          "message_id": 83,
+          "timestamp": "2026-12-20T06:14:00Z",
+          "sender_name": "Sam",
+          "from_me": false,
+          "message_type": "image",
+          "text": "Here’s the map.",
+          "sender_jid": "1003@lid",
+          "media": {
+            "downloaded": true,
+            "file_size_bytes": 412800,
+            "has_thumbnail": true,
+            "digest": "A map of Willow Park showing the east entrance beside the lake."
+          }
+        },
+        {
+          "message_id": 84,
+          "timestamp": "2026-12-20T06:15:00Z",
+          "sender_name": "Alex",
+          "from_me": false,
+          "message_type": "text",
+          "text": "See you by the lake!",
+          "sender_jid": "1001@lid"
+        }
+      ]
+    },
+    "agent": "Group chat name: \"Weekend\" · chat_id=7 · 1000007@g.us\nAlex (1001@lid), Sam (1003@lid)\n2026-12-20T06:10:00Z #81 Alex: Can we meet at six?\n2026-12-20T06:11:00Z #82 Me: Yes  [reply to #81]\n2026-12-20T06:14:00Z #83 Sam: Here’s the map.\n  Attached: Photo of: \"A map of Willow Park showing the east entrance beside the lake.\" (short digest)\n2026-12-20T06:15:00Z #84 Alex: See you by the lake!",
+    "blocks": [],
+    "tokens": [
+      151,
+      317
+    ],
+    "note": "#83 is the message ID for both the caption and the photo."
+  },
+  {
+    "name": "search_messages",
+    "title": "Find a phrase in a message or an attachment",
+    "source": {
+      "query": "lake",
+      "mode": "fts",
+      "sort": "recent",
+      "limit": 30,
+      "offset": 0,
+      "has_more": false,
+      "count": 2,
+      "messages": [
+        {
+          "message_id": 84,
+          "timestamp": "2026-12-20T06:15:00Z",
+          "sender_name": "Alex",
+          "from_me": false,
+          "message_type": "text",
+          "text": "See you by the lake!",
+          "sender_jid": "1001@lid",
+          "chat_id": 7,
+          "chat_name": "Weekend",
+          "chat_type": "group",
+          "chat_jid": "1000007@g.us",
+          "other_members": [
+            {
+              "name": "Alex",
+              "jid": "1001@lid"
+            },
+            {
+              "name": "Sam",
+              "jid": "1003@lid"
+            }
+          ]
+        },
+        {
+          "message_id": 83,
+          "timestamp": "2026-12-20T06:14:00Z",
+          "sender_name": "Sam",
+          "from_me": false,
+          "message_type": "image",
+          "text": "Here’s the map.",
+          "sender_jid": "1003@lid",
+          "media": {
+            "downloaded": true,
+            "file_size_bytes": 412800,
+            "has_thumbnail": true,
+            "digest": "A map of Willow Park showing the east entrance beside the lake.",
+            "digest_detail": "Plan of Willow Park. Follow the north path to the lake. The east gate is beside the benches."
+          },
+          "chat_id": 7,
+          "chat_name": "Weekend",
+          "chat_type": "group",
+          "chat_jid": "1000007@g.us"
+        }
+      ]
+    },
+    "agent": "2 matches · fts · recent\n\nGroup chat name: \"Weekend\" · chat_id=7 · 1000007@g.us\nAlex (1001@lid), Sam (1003@lid)\n2026-12-20T06:15:00Z #84 Alex: See you by the lake!\n2026-12-20T06:14:00Z #83 Sam: Here’s the map.\n  Attached: Photo of: \"A map of Willow Park showing the east entrance beside the lake.\" (short digest)\n  Attachment details: Plan of Willow Park. Follow the north path to the lake. The east gate is beside the benches.",
+    "blocks": [],
+    "tokens": [
+      136,
+      277
+    ],
+    "note": "Results keep their search order. The longer description follows the short one."
+  },
+  {
+    "name": "get_message_context",
+    "title": "Read around a specific message",
+    "source": {
+      "chat": {
+        "chat_id": 7,
+        "chat_name": "Weekend",
+        "chat_type": "group",
+        "chat_jid": "1000007@g.us",
+        "other_members": [
+          {
+            "name": "Alex",
+            "jid": "1001@lid"
+          },
+          {
+            "name": "Sam",
+            "jid": "1003@lid"
+          }
+        ]
+      },
+      "target_message_id": 82,
+      "messages": [
+        {
+          "message_id": 81,
+          "timestamp": "2026-12-20T06:10:00Z",
+          "sender_name": "Alex",
+          "from_me": false,
+          "message_type": "text",
+          "text": "Can we meet at six?",
+          "sender_jid": "1001@lid"
+        },
+        {
+          "message_id": 82,
+          "timestamp": "2026-12-20T06:11:00Z",
+          "sender_name": "Me",
+          "from_me": true,
+          "message_type": "text",
+          "text": "Yes",
+          "parent_message_id": 81,
+          "is_target": true
+        },
+        {
+          "message_id": 83,
+          "timestamp": "2026-12-20T06:14:00Z",
+          "sender_name": "Sam",
+          "from_me": false,
+          "message_type": "image",
+          "text": "Here’s the map.",
+          "sender_jid": "1003@lid",
+          "media": {
+            "downloaded": true,
+            "file_size_bytes": 412800,
+            "has_thumbnail": true,
+            "digest": "A map of Willow Park showing the east entrance beside the lake."
+          }
+        }
+      ]
+    },
+    "agent": "Group chat name: \"Weekend\" · chat_id=7 · 1000007@g.us\nAlex (1001@lid), Sam (1003@lid)\n2026-12-20T06:10:00Z #81 Alex: Can we meet at six?\n→ 2026-12-20T06:11:00Z #82 Me: Yes  [reply to #81]\n2026-12-20T06:14:00Z #83 Sam: Here’s the map.\n  Attached: Photo of: \"A map of Willow Park showing the east entrance beside the lake.\" (short digest)",
+    "blocks": [],
+    "tokens": [
+      130,
+      258
+    ],
+    "note": "The arrow marks the requested message. The bracketed number identifies the message it answers."
+  },
+  {
+    "name": "get_recent_activity",
+    "title": "Catch up across conversations",
+    "source": {
+      "since": "2026-12-20T06:00:00Z",
+      "hours": 1,
+      "total_messages_returned": 4,
+      "active_chat_count": 1,
+      "chats": [
+        {
+          "chat_id": 7,
+          "chat_name": "Weekend",
+          "chat_type": "group",
+          "chat_jid": "1000007@g.us",
+          "messages": [
+            {
+              "message_id": 81,
+              "timestamp": "2026-12-20T06:10:00Z",
+              "sender_name": "Alex",
+              "from_me": false,
+              "message_type": "text",
+              "text": "Can we meet at six?",
+              "sender_jid": "1001@lid"
+            },
+            {
+              "message_id": 82,
+              "timestamp": "2026-12-20T06:11:00Z",
+              "sender_name": "Me",
+              "from_me": true,
+              "message_type": "text",
+              "text": "Yes",
+              "parent_message_id": 81
+            },
+            {
+              "message_id": 83,
+              "timestamp": "2026-12-20T06:14:00Z",
+              "sender_name": "Sam",
+              "from_me": false,
+              "message_type": "image",
+              "text": "Here’s the map.",
+              "sender_jid": "1003@lid",
+              "media": {
+                "downloaded": true,
+                "file_size_bytes": 412800,
+                "has_thumbnail": true,
+                "digest": "A map of Willow Park showing the east entrance beside the lake."
+              }
+            },
+            {
+              "message_id": 84,
+              "timestamp": "2026-12-20T06:15:00Z",
+              "sender_name": "Alex",
+              "from_me": false,
+              "message_type": "text",
+              "text": "See you by the lake!",
+              "sender_jid": "1001@lid"
+            }
+          ],
+          "other_members": [
+            {
+              "name": "Alex",
+              "jid": "1001@lid"
+            },
+            {
+              "name": "Sam",
+              "jid": "1003@lid"
+            }
+          ]
+        }
+      ],
+      "has_more": false
+    },
+    "agent": "4 messages in 1 chat since 2026-12-20T06:00:00Z\n\nGroup chat name: \"Weekend\" · chat_id=7 · 1000007@g.us\nAlex (1001@lid), Sam (1003@lid)\n2026-12-20T06:10:00Z #81 Alex: Can we meet at six?\n2026-12-20T06:11:00Z #82 Me: Yes  [reply to #81]\n2026-12-20T06:14:00Z #83 Sam: Here’s the map.\n  Attached: Photo of: \"A map of Willow Park showing the east entrance beside the lake.\" (short digest)\n2026-12-20T06:15:00Z #84 Alex: See you by the lake!",
+    "blocks": [],
+    "tokens": [
+      173,
+      342
+    ],
+    "note": "The time window appears once. Each conversation has its own heading."
+  },
+  {
+    "name": "get_chat_info",
+    "title": "Inspect a group and its members",
+    "source": {
+      "chat_id": 7,
+      "jid": "1000007@g.us",
+      "name": "Weekend",
+      "chat_type": "group",
+      "last_message_date": "2026-12-20T06:15:00Z",
+      "last_message_preview": "See you by the lake!",
+      "message_count": 4,
+      "unread_count": 2,
+      "archived": false,
+      "stored_message_count": 4,
+      "sent_by_me_count": 1,
+      "starred_count": 0,
+      "first_message_date": "2026-12-20T06:10:00Z",
+      "group_creator": "Alex",
+      "participants": [
+        {
+          "jid": "1001@lid",
+          "name": "Alex",
+          "is_admin": true,
+          "is_active": true
+        },
+        {
+          "jid": "1003@lid",
+          "name": "Sam",
+          "is_admin": false,
+          "is_active": true
+        }
+      ],
+      "group_created_at": "2026-12-12T14:02:00Z",
+      "group_creator_jid": "1001@lid",
+      "other_active_members": 2,
+      "participant_count": 3
+    },
+    "agent": "Group chat name: \"Weekend\" · chat_id=7 · 1000007@g.us\nAlex (1001@lid) [admin], Sam (1003@lid)\n\n2 other active members · 2 unread\n4 stored messages · 1 sent by me · 0 starred\n2026-12-20T06:10:00Z to 2026-12-20T06:15:00Z\nCreated 2026-12-12T14:02:00Z by Alex (1001@lid)",
+    "blocks": [],
+    "tokens": [
+      112,
+      195
+    ],
+    "note": "The member count excludes your account. Admins retain their role labels."
+  },
+  {
+    "name": "search_contacts",
+    "title": "Look up a contact",
+    "source": {
+      "query": "mia",
+      "total": 2,
+      "limit": 25,
+      "contacts": [
+        {
+          "name": "Mia Reed",
+          "jid": "12025550123@s.whatsapp.net",
+          "lid": "2001@lid",
+          "phone_number": "+12025550123",
+          "direct_chat_id": 8
+        },
+        {
+          "name": "Mia Black",
+          "jid": "12025550127@s.whatsapp.net",
+          "phone_number": "+12025550127"
+        }
+      ]
+    },
+    "agent": "Chat with Mia Reed (2001@lid) chat_id=8 · 12025550123@s.whatsapp.net · +12025550123\nMia Black · 12025550127@s.whatsapp.net · +12025550127",
+    "blocks": [],
+    "tokens": [
+      50,
+      80
+    ],
+    "note": "A chat ID appears only when a direct conversation exists."
+  },
+  {
+    "name": "get_media",
+    "title": "Read an attachment and its native block",
+    "source": {
+      "media_metadata": {
+        "message_id": 83,
+        "chat_id": 7,
+        "chat_name": "Weekend",
+        "message_type": "image",
+        "timestamp": "2026-12-20T06:14:00Z",
+        "sender_name": "Sam",
+        "status": "ok",
+        "is_thumbnail": false,
+        "full_media_downloaded": true,
+        "has_thumbnail": true,
+        "caption": "Here’s the map.",
+        "mime_type": "image/jpeg",
+        "filename": "map.jpg",
+        "size_bytes": 412800,
+        "downloaded": true,
+        "resource_uri": "whatsapp://media/83",
+        "digest": "A map of Willow Park showing the east entrance beside the lake.",
+        "chat_type": "group",
+        "chat_jid": "1000007@g.us",
+        "other_members": [
+          {
+            "name": "Alex",
+            "jid": "1001@lid"
+          },
+          {
+            "name": "Sam",
+            "jid": "1003@lid"
+          }
+        ],
+        "sender_jid": "1003@lid"
+      },
+      "blocks": [
+        {
+          "type": "image",
+          "mime_type": "image/jpeg",
+          "size_bytes": 412800,
+          "preview_omitted": true
+        }
+      ]
+    },
+    "agent": "Group chat name: \"Weekend\" · chat_id=7 · 1000007@g.us\nAlex (1001@lid), Sam (1003@lid)\n2026-12-20T06:14:00Z #83 Sam: Here’s the map.\n  Attached: Photo of: \"A map of Willow Park showing the east entrance beside the lake.\" (short digest)\n  map.jpg · image/jpeg · 412800 bytes",
+    "blocks": [
+      "Image · JPEG · map.jpg"
+    ],
+    "tokens": [
+      91,
+      199
+    ],
+    "note": "The image travels in a separate MCP block. Public media links are off."
+  },
+  {
+    "name": "get_stats",
+    "title": "Check totals and top conversations",
+    "source": {
+      "database_path": "~/Example/ChatStorage.sqlite",
+      "database_last_modified": "2026-12-20T06:15:00Z",
+      "chats_by_type": {
+        "direct": 1,
+        "group": 1
+      },
+      "total_messages": 5,
+      "sent_by_me": 1,
+      "earliest_message_date": "2026-12-20T05:02:00Z",
+      "latest_message_date": "2026-12-20T06:15:00Z",
+      "top_chats": [
+        {
+          "chat_id": 7,
+          "name": "Weekend",
+          "chat_type": "group",
+          "message_count": 4,
+          "last_message_date": "2026-12-20T06:15:00Z",
+          "chat_jid": "1000007@g.us"
+        },
+        {
+          "chat_id": 8,
+          "name": "Mia",
+          "chat_type": "direct",
+          "message_count": 1,
+          "last_message_date": "2026-12-20T05:02:00Z",
+          "chat_jid": "12025550123@s.whatsapp.net",
+          "contact_lid": "2001@lid"
+        }
+      ]
+    },
+    "agent": "5 messages · 1 sent by me\n2026-12-20T05:02:00Z to 2026-12-20T06:15:00Z\nChats · direct 1, group 1\n\nGroup chat name: \"Weekend\" · chat_id=7 · 1000007@g.us\n4 messages · last 2026-12-20T06:15:00Z\n\nChat with Mia (2001@lid) chat_id=8 · 12025550123@s.whatsapp.net\n1 message · last 2026-12-20T05:02:00Z",
+    "blocks": [],
+    "tokens": [
+      129,
+      203
+    ],
+    "note": "The same headings identify each conversation in the ranking."
+  }
+];
+const previous=[
+  {
+    "name": "get_messages",
+    "agent": "Weekend · group · chat_id=7 · 1000007@g.us · 4 total · end\n2026-12-20 UTC\n06:10:00 #81 Alex (1001@lid) — Can we meet at six?\n06:11:00 #82 Me (reply to #81) — Yes\n06:14:00 message_id=83 Sam (1003@lid) (image, local, 412800 bytes) — Here’s the map.\n  Description of attached image: The east entrance is beside the lake.\n06:15:00 #84 Alex — See you by the lake!",
+    "tokens": [
+      129,
+      285
+    ]
+  },
+  {
+    "name": "search_messages",
+    "agent": "2 matches · fts · recent · end\nWeekend · group · chat_id=7 · 1000007@g.us\n2026-12-20 UTC\n06:15:00 #84 Alex (1001@lid) — See you by the lake!\n06:14:00 message_id=83 Sam (1003@lid) (image, local, 412800 bytes) — Here’s the map.\n  Description of attached image: The east entrance is beside the lake.\n  Attachment details: Plan of Willow Park. Follow the north path to the lake. The east gate is beside the benches.",
+    "tokens": [
+      126,
+      244
+    ]
+  },
+  {
+    "name": "list_chats",
+    "agent": "2 of 2 chats · end\nGroup chat name: \"Weekend\" · chat_id=7 · 1000007@g.us · 2 unread\nAlex (1001@lid), Me (1002@lid), Sam (1003@lid)\n2026-12-20T06:10:00Z #81 Alex — Can we meet at six?\n2026-12-20T06:11:00Z #82 Me — Yes\n2026-12-20T06:14:00Z message_id=83 Sam — [Photo] Here’s the map.\n2026-12-20T06:15:00Z #84 Alex — See you by the lake!\nMia · direct · chat_id=8 · 12025550123@s.whatsapp.net\n2026-12-20T05:02:00Z #80 Mia — See you on Monday.",
+    "tokens": [
+      187,
+      318
+    ]
+  },
+  {
+    "name": "get_message_context",
+    "agent": "Weekend · group · chat_id=7 · 1000007@g.us\n2026-12-20 UTC\n06:10:00 #81 Alex (1001@lid) — Can we meet at six?\n06:11:00 #82 Me (target, reply to #81) — Yes\n06:14:00 message_id=83 Sam (1003@lid) (image, local, 412800 bytes) — Here’s the map.\n  Description of attached image: The east entrance is beside the lake.",
+    "tokens": [
+      110,
+      226
+    ]
+  },
+  {
+    "name": "get_recent_activity",
+    "agent": "4 messages in 1 chat since 2026-12-20T06:00:00Z\nWeekend · group · chat_id=7 · 1000007@g.us\n2026-12-20 UTC\n06:10:00 #81 Alex (1001@lid) — Can we meet at six?\n06:11:00 #82 Me (reply to #81) — Yes\n06:14:00 message_id=83 Sam (1003@lid) (image, local, 412800 bytes) — Here’s the map.\n  Description of attached image: The east entrance is beside the lake.\n06:15:00 #84 Alex — See you by the lake!",
+    "tokens": [
+      145,
+      310
+    ]
+  },
+  {
+    "name": "get_chat_info",
+    "agent": "Weekend · group · chat_id=7 · 1000007@g.us · 2 unread\n4 stored · 1 sent by me · 0 starred\n2026-12-20T06:10:00Z to 2026-12-20T06:15:00Z\nCreated 2026-12-12T14:02:00Z by Alex (1001@lid)\n3 active · 3 including former members\nAlex (1001@lid) · admin\nMe (1002@lid)\nSam (1003@lid)",
+    "tokens": [
+      118,
+      210
+    ]
+  },
+  {
+    "name": "search_contacts",
+    "agent": "2 of 2 contacts\nMia Reed (12025550123@s.whatsapp.net, 2001@lid, +12025550123) · chat_id=8\nMia Black (12025550127@s.whatsapp.net, +12025550127)",
+    "tokens": [
+      56,
+      80
+    ]
+  },
+  {
+    "name": "get_media",
+    "agent": "Weekend · chat_id=7 · message_id=83 · Sam · 2026-12-20T06:14:00Z\nimage · map.jpg · image/jpeg · 412800 bytes\nCaption: Here’s the map.\nDescription of attached image: The east entrance is beside the lake.\nDisplay now: ![map.jpg](https://example.invalid/map.jpg)",
+    "tokens": [
+      77,
+      153
+    ]
+  },
+  {
+    "name": "get_stats",
+    "agent": "5 messages · 1 sent by me\n2026-12-20T05:02:00Z to 2026-12-20T06:15:00Z\nChats · direct 1, group 1\nWeekend · group · chat_id=7 · 4 messages · last 2026-12-20T06:15:00Z\nMia · direct · chat_id=8 · 1 message · last 2026-12-20T05:02:00Z",
+    "tokens": [
+      106,
+      171
+    ]
+  }
+];
+const $=id=>document.getElementById(id);
+const select=$('which');
+for(const item of samples) select.add(new Option(item.name,item.name));
+let mode='agent';
+function formatText(target,value) {
+  target.replaceChildren();
+  const matches=/^Group chat name: "[^"\n]*"|^Chat with [^(\n]+(?= \(| chat_id)|\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ|#\d+|\b(?:message_id|chat_id)=\d+|Attached: [^:\n]+:|^\d{4}-\d\d-\d\d UTC/gm;
+  let pos=0;
+  for(const match of value.matchAll(matches)){
+    const str=match[0];
+    const s=document.createElement('span');
+    target.append(value.slice(pos,match.index));
+    s.className=/^\d{4}-/.test(str)?'stamp':/^Attached/.test(str)?'att':/^Group|^Chat with/.test(str)?'head':'ref';
+    s.textContent=str;
+    target.appendChild(s);
+    pos=match.index+str.length;
+  }
+  target.append(value.slice(pos));
+  target.scrollTop=0;
+}
+function show(){
+ const row=samples[select.selectedIndex];
+ $('caption').textContent=row.title;
+ $('hint').textContent=(select.selectedIndex+1)+' / '+samples.length;
+ $('note').textContent=row.note;
+ $('follow').hidden=!row.agent.includes('#83');
+ formatText($('agent'),row.agent);
+ showComparison(row);
+ $('agentCount').textContent=row.tokens[0]+' tokens';
+ $('sourceCount').textContent=row.tokens[1]+' tokens';
+ $('attachment').hidden=!row.blocks.length;
+ $('attachment').querySelector('span').textContent=row.blocks.join(' · ');
+ const json=JSON.stringify(row.source,null,2);
+ const source=$('source');
+ source.replaceChildren();
+ let pos=0;
+ for(const m of json.matchAll(/"(?:\\.|[^"\\])*"|\b(?:true|false|null|\d+)\b/g)){
+  source.append(json.slice(pos,m.index));
+  const s=document.createElement('span');
+  pos=m.index+m[0].length;
+  s.className=json[pos]===':'?'key':m[0][0]==='"'?'string':'num';
+  s.textContent=m[0];
+  source.append(s);
+ }
+ source.append(json.slice(pos));
+ source.scrollTop=0;
+}
+function showComparison(row){
+ const baseline=mode==='both'?previous.find(item=>item.name===row.name):null;
+ formatText($('current'),baseline?.agent || '');
+ $('currentCount').textContent=baseline?baseline.tokens[0]+' tokens':'';
+}
+function changeMode(next) {
+ mode=next;
+ showComparison(samples[select.selectedIndex]);
+ for (const b of document.querySelectorAll('[data-mode]')) b.setAttribute('aria-pressed',String(b.dataset.mode===mode));
+ $('currentPane').hidden=mode!=='both';
+ $('sourcePane').hidden=mode!=='source';
+ $('panes').classList.toggle('both',mode!=='agent');
+ $('main').classList.toggle('wide',mode!=='agent');
+}
+function loadTool(){
+ const id=location.hash.slice(1);
+ select.value=samples.some(entry=>entry.name===id)?id:'list_chats';
+ show();
+}
+select.addEventListener('change',()=>{
+ if(location.hash.slice(1)!==select.value)location.hash=select.value;
+ show();
+});
+window.addEventListener('hashchange',loadTool);
+for(const button of document.querySelectorAll('[data-mode]')) button.addEventListener('click',()=>changeMode(button.dataset.mode));
+for(const button of document.querySelectorAll('[data-copy]')) button.addEventListener('click',async()=>{
+ const pane=$(button.dataset.copy);
+ try {
+  await navigator.clipboard.writeText(pane.textContent);
+  button.textContent='Copied';
+ } catch {
+  const range=document.createRange();range.selectNodeContents(pane);
+  const selection=getSelection();selection.removeAllRanges();selection.addRange(range);
+  button.textContent='Selected';
+ }
+ setTimeout(()=>button.textContent='Copy',1400);
+});
+$('theme').addEventListener('click',()=>{
+ $('theme').textContent=document.documentElement.classList.toggle('light')?'Dark':'Light';
+});
+loadTool();
+</script>
+</body>
+</html>
